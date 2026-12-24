@@ -32,10 +32,6 @@
   }
 }
 
-input[type="range"] {
-  accent-color: #0f5c4d;
-}
-
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

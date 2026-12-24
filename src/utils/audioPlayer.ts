@@ -2,32 +2,24 @@ import {
   downsampleFloat32,
   float32ToPcm16Base64,
   pcm16Base64ToFloat32,
-} from './garhwali';
+} from './pcm';
 
 /**
  * Gapless 24kHz PCM playback scheduler using Web Audio API.
- * Exposes an AnalyserNode for crisp real-time waveform rendering.
  */
 export class PcmStreamPlayer {
   private ctx: AudioContext | null = null;
-  private analyser: AnalyserNode | null = null;
   private nextStartTime = 0;
   private activeSources = new Set<AudioBufferSourceNode>();
   private sampleRate: number;
-  private onActivityChange?: (playing: boolean) => void;
 
-  constructor(sampleRate = 24000, onActivityChange?: (playing: boolean) => void) {
+  constructor(sampleRate = 24000) {
     this.sampleRate = sampleRate;
-    this.onActivityChange = onActivityChange;
   }
 
   private ensureContext(): AudioContext {
     if (!this.ctx || this.ctx.state === 'closed') {
       this.ctx = new AudioContext({ sampleRate: this.sampleRate });
-      this.analyser = this.ctx.createAnalyser();
-      this.analyser.fftSize = 256;
-      this.analyser.smoothingTimeConstant = 0.78;
-      this.analyser.connect(this.ctx.destination);
     }
     if (this.ctx.state === 'suspended') {
       void this.ctx.resume();
@@ -35,11 +27,12 @@ export class PcmStreamPlayer {
     return this.ctx;
   }
 
-  getAnalyser(): AnalyserNode | null {
-    return this.analyser;
+  /** Call from a click handler so the browser allows playback once audio arrives. */
+  unlock(): void {
+    this.ensureContext();
   }
 
-  enqueuePcm16Base64(base64: string, playbackRate = 1): void {
+  enqueuePcm16Base64(base64: string): void {
     const ctx = this.ensureContext();
     const float32 = pcm16Base64ToFloat32(base64);
     if (float32.length === 0) return;
@@ -49,12 +42,7 @@ export class PcmStreamPlayer {
 
     const source = ctx.createBufferSource();
     source.buffer = buffer;
-    source.playbackRate.value = Math.min(1.3, Math.max(0.7, playbackRate));
-    if (this.analyser) {
-      source.connect(this.analyser);
-    } else {
-      source.connect(ctx.destination);
-    }
+    source.connect(ctx.destination);
 
     const now = ctx.currentTime;
     if (this.nextStartTime < now + 0.02) {
@@ -63,19 +51,12 @@ export class PcmStreamPlayer {
 
     const startTime = this.nextStartTime;
     source.start(startTime);
-    const effectiveDuration = buffer.duration / source.playbackRate.value;
-    this.nextStartTime = startTime + effectiveDuration;
+    this.nextStartTime = startTime + buffer.duration;
 
     this.activeSources.add(source);
-    if (this.activeSources.size === 1) {
-      this.onActivityChange?.(true);
-    }
 
     source.onended = () => {
       this.activeSources.delete(source);
-      if (this.activeSources.size === 0) {
-        this.onActivityChange?.(false);
-      }
     };
   }
 
@@ -90,7 +71,6 @@ export class PcmStreamPlayer {
     }
     this.activeSources.clear();
     this.nextStartTime = 0;
-    this.onActivityChange?.(false);
   }
 
   dispose(): void {
@@ -99,7 +79,6 @@ export class PcmStreamPlayer {
       void this.ctx.close();
     }
     this.ctx = null;
-    this.analyser = null;
   }
 }
 
@@ -111,11 +90,6 @@ export class MicPcmStreamer {
   private stream: MediaStream | null = null;
   private source: MediaStreamAudioSourceNode | null = null;
   private processor: ScriptProcessorNode | null = null;
-  private analyser: AnalyserNode | null = null;
-
-  getAnalyser(): AnalyserNode | null {
-    return this.analyser;
-  }
 
   async start(onChunk: (base64Pcm16: string) => void): Promise<void> {
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -143,16 +117,12 @@ export class MicPcmStreamer {
     }
 
     this.source = this.ctx.createMediaStreamSource(this.stream);
-    this.analyser = this.ctx.createAnalyser();
-    this.analyser.fftSize = 256;
-    this.analyser.smoothingTimeConstant = 0.72;
-
-    this.processor = this.ctx.createScriptProcessor(4096, 1, 1);
+    // Stopping drops the unfinished block, so keep it short (64 ms) to not clip the last word.
+    this.processor = this.ctx.createScriptProcessor(1024, 1, 1);
     const muteGain = this.ctx.createGain();
     muteGain.gain.value = 0;
 
-    this.source.connect(this.analyser);
-    this.analyser.connect(this.processor);
+    this.source.connect(this.processor);
     this.processor.connect(muteGain);
     muteGain.connect(this.ctx.destination);
 
@@ -171,10 +141,6 @@ export class MicPcmStreamer {
       this.processor.disconnect();
       this.processor = null;
     }
-    if (this.analyser) {
-      this.analyser.disconnect();
-      this.analyser = null;
-    }
     if (this.source) {
       this.source.disconnect();
       this.source = null;
@@ -190,23 +156,4 @@ export class MicPcmStreamer {
     }
     this.ctx = null;
   }
-}
-
-/**
- * Play a WAV base64 audio clip (unary TTS / dialogue response) and return an HTMLAudioElement.
- */
-export function createWavAudioUrl(base64: string, mimeType = 'audio/wav'): string {
-  const binary = atob(base64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  const blob = new Blob([bytes], { type: mimeType });
-  return URL.createObjectURL(blob);
-}
-
-export function buildWsUrl(pathname: string, params: Record<string, string>): string {
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const query = new URLSearchParams(params).toString();
-  return `${protocol}//${window.location.host}${pathname}${query ? `?${query}` : ''}`;
 }

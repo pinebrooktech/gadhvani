@@ -1,167 +1,206 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import test, { after, before } from 'node:test';
-import {
-  buildSpeechStyleDirective,
-  DEFAULT_MODULATION_PROFILE,
-  DIALECT_REGISTERS,
-  PRESET_VOICES,
-  type SpeechToSpeechResult,
-} from '../src/utils/garhwali.js';
-import { pcmToWav, stripWavHeader } from '../server/audio.js';
+import test, { after, before, beforeEach } from 'node:test';
+import { WebSocket, WebSocketServer } from 'ws';
+import { DIRECTIONS, REGISTERS, VOICES } from '../src/profiles.js';
+import { pcmToWav, readWav } from '../server/audio.js';
 
-// Stand-in for the Gemini API: records requests and answers in the Interactions format.
-const PCM = Buffer.alloc(4800, 7);
-let upstreamRequests: any[] = [];
-let transcript = 'Where do you live?';
-const upstream = http.createServer(async (req, res) => {
-  const chunks: Buffer[] = [];
-  for await (const chunk of req) chunks.push(chunk as Buffer);
-  const body = JSON.parse(Buffer.concat(chunks).toString());
-  upstreamRequests.push(body);
-  const audio = { type: 'audio', mime_type: 'audio/l16', data: PCM.toString('base64') };
-  if (body.stream) {
-    res.setHeader('Content-Type', 'text/event-stream');
-    const event = { event_type: 'step.delta', index: 0, delta: audio };
-    res.end(`event: step.delta\ndata: ${JSON.stringify(event)}\n\n`);
-    return;
-  }
-  const content = body.model.includes('tts')
-    ? audio
-    : {
-        type: 'text',
-        text: JSON.stringify({
-          sourceText: transcript,
-          sourceLanguage: 'en',
-          garhwaliDevanagari: transcript && 'तू कख रैंदि?',
-          garhwaliRoman: transcript && 'Tu kakh raindi?',
-        }),
-      };
-  res.setHeader('Content-Type', 'application/json');
-  res.end(
-    JSON.stringify({ id: 'x', status: 'completed', steps: [{ type: 'model_output', content: [content] }] }),
-  );
+// Stand-in for the Gemini Live API: records setup and audio, then replies in its message format.
+const REPLY = Buffer.alloc(4800, 7);
+const clip = readFileSync(new URL('./fixtures/grandfather-en.wav', import.meta.url));
+let setups: any[] = [];
+let heard: Buffer[] = [];
+let mode: 'reply' | 'mute' | 'quota' | 'drop' = 'reply';
+
+const upstreamHttp = http.createServer();
+new WebSocketServer({ server: upstreamHttp }).on('connection', (ws) => {
+  const send = (message: object) => ws.send(JSON.stringify(message));
+  let frames = 0;
+  const reply = () => {
+    if (mode === 'drop') return ws.close(1011, 'internal');
+    if (mode === 'reply') {
+      send({ serverContent: { inputTranscription: { text: 'How is ' } } });
+      send({ serverContent: { inputTranscription: { text: 'he?' } } });
+      send({ serverContent: { outputTranscription: { text: 'कन छ?' } } });
+      for (let i = 0; i < 2; i++) {
+        const inlineData = { mimeType: 'audio/pcm;rate=24000', data: REPLY.toString('base64') };
+        send({ serverContent: { modelTurn: { parts: [{ inlineData }] } } });
+      }
+    }
+    send({ serverContent: { turnComplete: true } });
+  };
+  ws.on('message', (raw) => {
+    const msg = JSON.parse(raw.toString());
+    if (msg.setup) {
+      setups.push(msg.setup);
+      if (mode === 'quota') ws.close(1011, 'You exceeded your current quota');
+      else send({ setupComplete: {} });
+      return;
+    }
+    if (msg.realtimeInput?.audio) {
+      heard.push(Buffer.from(msg.realtimeInput.audio.data, 'base64'));
+      const automatic = !setups.at(-1).realtimeInputConfig?.automaticActivityDetection?.disabled;
+      if (automatic && ++frames === 3) reply();
+    }
+    if (msg.realtimeInput?.activityEnd) reply();
+  });
 });
 
 let base = '';
 let server: http.Server;
-
 before(async () => {
-  await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  await new Promise<void>((resolve) => upstreamHttp.listen(0, '127.0.0.1', resolve));
   process.env.GEMINI_API_KEY = 'test-key';
-  process.env.GOOGLE_GEMINI_BASE_URL = `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`;
+  process.env.GOOGLE_GEMINI_BASE_URL = `http://127.0.0.1:${(upstreamHttp.address() as AddressInfo).port}`;
   ({ server } = await import('../server/app.js'));
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
-
+beforeEach(() => {
+  setups = [];
+  heard = [];
+  mode = 'reply';
+});
 after(() => {
-  server.close();
-  upstream.close();
+  for (const s of [server, upstreamHttp]) {
+    s.close();
+    s.closeAllConnections();
+  }
 });
 
+const recording = { audio: clip.toString('base64'), mimeType: 'audio/wav' };
 const post = (path: string, body: unknown) =>
   fetch(base + path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(20_000),
+    signal: AbortSignal.timeout(10_000),
   });
-const recording = { audio: Buffer.alloc(3200).toString('base64'), mimeType: 'audio/pcm;rate=16000' };
+async function events(res: Response) {
+  return (await res.text())
+    .trim()
+    .split('\n\n')
+    .map((block) => block.match(/^event: (.+)\ndata: (.+)$/)!)
+    .map(([, name, data]) => ({ name, data: JSON.parse(data) }));
+}
 
-for (const { id: voiceName } of PRESET_VOICES) {
-  for (const { id: register } of DIALECT_REGISTERS) {
-    test(`speech-to-speech: ${voiceName} / ${register}`, async () => {
-      upstreamRequests = [];
-      const profile = { ...DEFAULT_MODULATION_PROFILE, voiceName, register };
-      const res = await post('/api/speech-to-speech', { ...recording, profile });
-      const data = (await res.json()) as SpeechToSpeechResult;
-      assert.equal(res.status, 200, JSON.stringify(data));
+for (const { id: direction, to } of DIRECTIONS) {
+  for (const { id: voice } of VOICES) {
+    for (const { id: register, style } of REGISTERS) {
+      test(`${direction} ${voice} ${register}`, async () => {
+        const options = { direction, voice, register };
+        const res = await post('/api/speech-to-speech/stream', { ...recording, ...options });
+        assert.equal(res.status, 200);
+        const got = await events(res);
+        assert.deepEqual(
+          got.map((e) => e.name),
+          ['meta', 'source', 'source', 'translation', 'audio', 'audio', 'done'],
+        );
+        assert.deepEqual(got[0].data, { ...options, sampleRate: 24000 });
+        assert.deepEqual(Buffer.from(got[4].data.pcm, 'base64'), REPLY);
 
-      const [understand, speak] = upstreamRequests;
-      assert.equal(understand.input[0].mime_type, 'audio/wav');
-      assert.match(understand.input[1].text, new RegExp(`"${register}" register`));
-      assert.equal(speak.input[0].text, 'तू कख रैंदि?');
-      assert.equal(speak.input[0].annotations[0].style, buildSpeechStyleDirective(profile));
-      assert.equal(speak.generation_config.speech_config[0].voice, voiceName);
-
-      assert.equal(data.sourceText, 'Where do you live?');
-      assert.equal(data.voice, voiceName);
-      assert.equal(data.register, register);
-      const wav = Buffer.from(data.audioBase64, 'base64');
-      assert.equal(wav.toString('latin1', 0, 4), 'RIFF');
-      assert.deepEqual(stripWavHeader(wav), PCM);
-    });
-
-    test(`speech-to-speech stream: ${voiceName} / ${register}`, async () => {
-      upstreamRequests = [];
-      const profile = { ...DEFAULT_MODULATION_PROFILE, voiceName, register };
-      const res = await post('/api/speech-to-speech/stream', { ...recording, profile });
-      assert.equal(res.status, 200);
-      assert.match(res.headers.get('content-type') ?? '', /text\/event-stream/);
-      const events = (await res.text())
-        .trim()
-        .split('\n\n')
-        .map((block) => block.match(/^event: (.+)\ndata: (.+)$/)!)
-        .map(([, name, data]) => ({ name, data: JSON.parse(data) }));
-
-      assert.deepEqual(events.map((e) => e.name), ['transcript', 'meta', 'audio', 'done']);
-      assert.equal(events[0].data.sourceText, 'Where do you live?');
-      assert.equal(events[0].data.register, register);
-      assert.deepEqual(Buffer.from(events[2].data.pcm, 'base64'), PCM);
-      const speak = upstreamRequests[1];
-      assert.equal(speak.stream, true);
-      assert.equal(speak.generation_config.speech_config[0].voice, voiceName);
-      assert.equal(speak.input[0].annotations[0].style, buildSpeechStyleDirective(profile));
-    });
+        const [setup] = setups;
+        assert.match(setup.model, /gemini-4-live$/);
+        const speech = setup.generationConfig.speechConfig;
+        assert.equal(speech.voiceConfig.prebuiltVoiceConfig.voiceName, voice);
+        assert.equal(speech.languageCode, to === 'Garhwali' ? 'hi-IN' : 'en-IN');
+        const instruction = JSON.stringify(setup.systemInstruction);
+        assert.ok(instruction.includes(style));
+        assert.match(instruction, new RegExp(`say the same thing in ${to}`));
+        assert.deepEqual(Buffer.concat(heard), readWav(clip)!.pcm);
+      });
+    }
   }
 }
 
-test('speech-to-speech rejects unusable recordings', async () => {
-  const status = async (body: unknown) => (await post('/api/speech-to-speech', body)).status;
-  assert.equal(await status({}), 400);
-  assert.equal(await status({ ...recording, audio: 'data:audio/wav;base64,AAAA' }), 400);
-  assert.equal(await status({ ...recording, mimeType: 'video/mp4' }), 415);
-  assert.equal(await status({ ...recording, mimeType: 'audio/pcm;rate=1' }), 400);
-  assert.equal(await status({ ...recording, audio: 'A'.repeat(4 * 1024 * 1024 + 400) }), 413);
-
-  const oversized = await post('/api/speech-to-speech', { audio: 'A'.repeat(6 * 1024 * 1024) });
-  assert.equal(oversized.status, 413);
-  assert.match(((await oversized.json()) as { error: string }).error, /too large/);
-});
-
-test('speech-to-speech reports silence instead of speaking', async () => {
-  upstreamRequests = [];
-  transcript = '';
+test('the plain route returns the whole reply as a WAV', async () => {
   const res = await post('/api/speech-to-speech', recording);
-  const streamed = await post('/api/speech-to-speech/stream', recording);
-  transcript = 'Where do you live?';
-  assert.equal(res.status, 422);
-  assert.equal(streamed.status, 422);
-  assert.equal(upstreamRequests.length, 2);
+  const { audioBase64, ...rest } = (await res.json()) as any;
+  assert.equal(res.status, 200);
+  assert.deepEqual(rest, {
+    direction: 'en-gbm',
+    voice: 'Kore',
+    register: 'conversational',
+    sourceText: 'How is he?',
+    translatedText: 'कन छ?',
+    mimeType: 'audio/wav',
+  });
+  const wav = readWav(Buffer.from(audioBase64, 'base64'))!;
+  assert.equal(wav.sampleRate, 24000);
+  assert.deepEqual(wav.pcm, Buffer.concat([REPLY, REPLY]));
 });
 
-test('streaming TTS delivers audio and finishes', async () => {
-  const res = await post('/api/tts/stream', { text: 'नमस्कार' });
-  const body = await res.text();
-  assert.match(body, /event: audio/);
-  assert.match(body, /event: done/);
+test('invalid requests are refused before reaching the model', async () => {
+  for (const path of ['/api/speech-to-speech', '/api/speech-to-speech/stream']) {
+    const status = async (body: object) => (await post(path, body)).status;
+    assert.equal(await status({}), 400);
+    assert.equal(await status({ ...recording, voice: 'Nobody' }), 400);
+    assert.equal(await status({ ...recording, direction: 'en-fr' }), 400);
+    assert.equal(await status({ ...recording, mimeType: 'audio/webm' }), 415);
+    assert.equal(await status({ audio: 'AAAA', mimeType: 'audio/pcm;rate=1' }), 400);
+    assert.equal(await status({ audio: Buffer.alloc(32000).toString('base64'), mimeType: 'audio/pcm' }), 422);
+    assert.equal(await status({ audio: 'A'.repeat(6 * 1024 * 1024) }), 413);
+  }
+  assert.equal(setups.length, 0);
 });
 
-test('stripWavHeader skips extra chunks and leaves bare PCM alone', () => {
-  const wav = pcmToWav(PCM, 24000);
+test('model failures keep their HTTP status on both routes', async () => {
+  for (const path of ['/api/speech-to-speech', '/api/speech-to-speech/stream']) {
+    mode = 'mute';
+    assert.equal((await post(path, recording)).status, 422);
+    mode = 'quota';
+    assert.equal((await post(path, recording)).status, 429);
+    mode = 'drop';
+    assert.equal((await post(path, recording)).status, 502);
+  }
+});
+
+function openSocket(query: string) {
+  const ws = new WebSocket(`${base.replace('http', 'ws')}/ws/speech-to-speech?${query}`);
+  const messages: any[] = [];
+  ws.on('message', (raw) => messages.push(JSON.parse(raw.toString())));
+  return { ws, messages, closed: new Promise((resolve) => ws.on('close', resolve)) };
+}
+
+test('the socket interprets continuously and keeps audio sent before it is ready', async () => {
+  const { ws, messages, closed } = openSocket('direction=gbm-en&voice=Puck&register=tehri');
+  ws.on('open', () => {
+    for (let i = 0; i < 3; i++) ws.send(JSON.stringify({ audio: Buffer.alloc(3200, i + 1).toString('base64') }));
+  });
+  ws.on('message', () => {
+    if (messages.at(-1).type === 'turnComplete') ws.close();
+  });
+  await closed;
+  assert.deepEqual(
+    messages.map((m) => m.type),
+    ['ready', 'source', 'source', 'translation', 'audio', 'audio', 'turnComplete'],
+  );
+  assert.equal(messages[0].voice, 'Puck');
+  assert.deepEqual(heard.map((b) => b[0]), [1, 2, 3]);
+});
+
+test('the socket explains invalid options and upstream failures', async () => {
+  const invalid = openSocket('voice=Nobody');
+  await invalid.closed;
+  assert.match(invalid.messages[0].error, /"voice" must be one of/);
+  mode = 'quota';
+  const failed = openSocket('');
+  await failed.closed;
+  assert.match(failed.messages[0].error, /quota/);
+});
+
+test('removed routes are gone', async () => {
+  assert.equal((await post('/api/tts', {})).status, 404);
+  assert.equal((await fetch(`${base}/api/dataset`)).status, 404);
+});
+
+test('WAV reading skips extra chunks and refuses stereo', () => {
+  const wav = pcmToWav(REPLY, 24000);
   const list = Buffer.from('LIST\x04\x00\x00\x00abcd', 'latin1');
-  assert.deepEqual(stripWavHeader(Buffer.concat([wav.subarray(0, 36), list, wav.subarray(36)])), PCM);
-  assert.deepEqual(stripWavHeader(PCM), PCM);
-});
-
-test('GET /api lists exactly the HTTP routes the server registers', async () => {
-  const { app } = await import('../server/app.js');
-  const registered = (app as any)._router.stack
-    .filter((layer: any) => layer.route)
-    .map(({ route }: any) => `${Object.keys(route.methods)[0].toUpperCase()} ${route.path}`);
-  const { routes } = (await (await fetch(`${base}/api`)).json()) as any;
-  const listed = routes.filter((r: any) => r.method !== 'WS').map((r: any) => `${r.method} ${r.path}`);
-  assert.deepEqual(listed.sort(), registered.sort());
+  assert.deepEqual(readWav(Buffer.concat([wav.subarray(0, 36), list, wav.subarray(36)])), { pcm: REPLY, sampleRate: 24000 });
+  const stereo = Buffer.from(wav);
+  stereo.writeUInt16LE(2, 22);
+  assert.equal(readWav(stereo), null);
 });

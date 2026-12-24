@@ -1,6 +1,0 @@
-{
-  "name": "GadhVani",
-  "description": "Live conversational Garhwali text-to-speech and real-time speech-to-speech translation studio grounded in the hikinegi/Garhwali-Dataset and LoRA voice modulation profile.",
-  "requestFramePermissions": ["microphone"],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
