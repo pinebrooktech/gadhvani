@@ -287,7 +287,8 @@ export default function App() {
 
         {activeTab === 'translate' && (
           <LiveTranslateView
-            defaultVoice={profile.voiceName}
+            profile={profile}
+            customRows={customRows}
             onAppendTranscript={handleAppendTranscript}
           />
         )}
