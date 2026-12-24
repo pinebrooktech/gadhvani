@@ -9,7 +9,7 @@ import { pcmToWav, readWav } from '../server/audio.js';
 
 // Stand-in for the Gemini Live API: records setup and audio, then replies in its message format.
 const REPLY = Buffer.alloc(4800, 7);
-const clip = readFileSync(new URL('./fixtures/grandfather-en.wav', import.meta.url));
+const clip = readFileSync(new URL('./fixtures/statement-en.wav', import.meta.url));
 let setups: any[] = [];
 let heard: Buffer[] = [];
 let mode: 'reply' | 'mute' | 'quota' | 'drop' = 'reply';
@@ -109,7 +109,11 @@ for (const { id: direction, to } of DIRECTIONS) {
         const instruction = JSON.stringify(setup.systemInstruction);
         assert.ok(instruction.includes(style));
         assert.match(instruction, new RegExp(`say the same thing in ${to}`));
-        assert.deepEqual(Buffer.concat(heard), readWav(clip)!.pcm);
+        // 0.6 s of silence, the clip, then 1 s of silence, at 16 kHz.
+        const sent = Buffer.concat(heard);
+        const { pcm } = readWav(clip)!;
+        assert.equal(sent.length, 19_200 + pcm.length + 32_000);
+        assert.deepEqual(sent.subarray(19_200, 19_200 + pcm.length), pcm);
       });
     }
   }

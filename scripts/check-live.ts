@@ -5,17 +5,25 @@ import { REGISTERS, VOICES } from '../src/profiles.js';
 import { peakLevel, readWav } from '../server/audio.js';
 
 const base = (process.argv[2] || 'http://localhost:3000').replace(/\/$/, '');
-const clip = readFileSync(new URL('../tests/fixtures/grandfather-en.wav', import.meta.url)).toString('base64');
+const fixture = (name: string) =>
+  readFileSync(new URL(`../tests/fixtures/${name}.wav`, import.meta.url)).toString('base64');
+const statement = fixture('statement-en');
+// The model is tempted to answer this one, or to ignore it.
+const question = fixture('question-en');
 
-async function speak(body: object) {
+async function speak(body: object, retries = 2): Promise<any> {
   const started = Date.now();
   const res = await fetch(`${base}/api/speech-to-speech`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ mimeType: 'audio/wav', ...body }),
-    signal: AbortSignal.timeout(30_000),
+    signal: AbortSignal.timeout(40_000),
   });
   const text = await res.text();
+  if (res.status === 429 && retries > 0) {
+    await new Promise((resolve) => setTimeout(resolve, 5000));
+    return speak(body, retries - 1);
+  }
   if (!res.ok) throw new Error(`HTTP ${res.status}: ${text.slice(0, 160)}`);
   const data = JSON.parse(text);
   const { pcm } = readWav(Buffer.from(data.audioBase64, 'base64'))!;
@@ -23,26 +31,45 @@ async function speak(body: object) {
   return { ...data, ms: Date.now() - started };
 }
 
-const queue = VOICES.flatMap((v) => REGISTERS.map((r) => ({ voice: v.id, register: r.id })));
-const total = queue.length;
-let failures = 0;
+function expectWords(text: string, words: RegExp[], context: string) {
+  const missing = words.filter((word) => !word.test(text));
+  if (missing.length) throw new Error(`missing ${missing.join(' ')} in "${text}" ${context}`);
+}
 
+async function roundTrip(profile: object, audio: string, heard: RegExp[], returned: RegExp[]) {
+  const there = await speak({ ...profile, direction: 'en-gbm', audio });
+  expectWords(there.sourceText, heard, '(transcript)');
+  const back = await speak({ ...profile, direction: 'gbm-en', audio: there.audioBase64 });
+  expectWords(back.translatedText, returned, `(from "${there.translatedText}")`);
+  return `${there.ms}ms ${there.translatedText} => ${back.ms}ms ${back.translatedText}`;
+}
+
+const checks = VOICES.flatMap((v) =>
+  REGISTERS.map((r) => ({
+    label: `${v.id}/${r.id}`,
+    run: () =>
+      roundTrip({ voice: v.id, register: r.id }, statement, [/morning/i, /brother/i, /tomorrow/i], [/brother/i, /Delhi/i, /home/i]),
+  })),
+);
+checks.unshift({
+  label: 'question is translated, not answered',
+  run: () => roundTrip({}, question, [/capital/i], [/capital/i, /France/i, /\?/]),
+});
+
+const total = checks.length;
+let failures = 0;
 async function worker() {
-  for (let profile = queue.shift(); profile; profile = queue.shift()) {
-    const label = `${profile.voice}/${profile.register}`;
+  for (let check = checks.shift(); check; check = checks.shift()) {
     try {
-      const there = await speak({ ...profile, direction: 'en-gbm', audio: clip });
-      if (!/दाद|बुबा/.test(there.translatedText)) throw new Error(`lost the meaning: ${there.translatedText}`);
-      const back = await speak({ ...profile, direction: 'gbm-en', audio: there.audioBase64 });
-      if (!/grand(father|pa)/i.test(back.translatedText)) throw new Error(`lost on the way back: ${there.translatedText} => ${back.translatedText}`);
-      console.log(`ok   ${label} ${there.ms}ms ${there.translatedText} => ${back.ms}ms ${back.translatedText}`);
+      console.log(`ok   ${check.label} ${await check.run()}`);
     } catch (err) {
       failures++;
-      console.log(`FAIL ${label}: ${(err as Error).message}`);
+      console.log(`FAIL ${check.label}: ${(err as Error).message}`);
     }
   }
 }
 
-await Promise.all(Array.from({ length: 6 }, worker));
-console.log(`${total - failures}/${total} profiles passed in both directions`);
+// Gemini limits how many Live sessions run at once, so stay low.
+await Promise.all(Array.from({ length: 4 }, worker));
+console.log(`${total - failures}/${total} checks passed`);
 process.exitCode = failures ? 1 : 0;
