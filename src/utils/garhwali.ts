@@ -62,6 +62,18 @@ export interface TranslationResult {
   matchedExamples: Array<{ english: string; garhwali: string }>;
 }
 
+export interface SpeechToSpeechResult {
+  sourceText: string;
+  sourceLanguage: string;
+  garhwaliDevanagari: string;
+  garhwaliRoman: string;
+  audioBase64: string;
+  mimeType: string;
+  voice: string;
+  register: DialectRegister;
+  styleDirective: string;
+}
+
 export interface TranscriptEntry {
   id: string;
   timestamp: number;
@@ -80,6 +92,9 @@ export const PRESET_VOICES = [
   { id: 'Fenrir', label: 'Fenrir', description: 'Resonant, steady storytelling delivery' },
   { id: 'Zephyr', label: 'Zephyr', description: 'Light, clear phrasing for learners and greetings' },
 ] as const;
+
+/** Served by POST /api/speech-to-speech; the live interpreter model does not speak Garhwali. */
+export const GARHWALI_TARGET = { code: 'gbm', label: 'Garhwali', shortLabel: 'Garhwali' } as const;
 
 export const LIVE_TRANSLATE_TARGETS = [
   {
@@ -341,6 +356,11 @@ export function float32ToPcm16Base64(float32: Float32Array): string {
     binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
   }
   return btoa(binary);
+}
+
+/** Join base64 PCM chunks into one base64 string (each chunk may carry its own padding). */
+export function joinPcm16Base64(chunks: string[]): string {
+  return btoa(chunks.map((chunk) => atob(chunk)).join(''));
 }
 
 /**
