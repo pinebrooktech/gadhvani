@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ArrowLeftRight, Loader2, Mic, Square } from 'lucide-react';
+import { ApiPanel } from './ApiPanel';
 import { DEFAULT_OPTIONS, DIRECTIONS, REGISTERS, VOICES, type RegisterId, type VoiceId } from './profiles';
 import { MicPcmStreamer, PcmStreamPlayer } from './utils/audioPlayer';
 import { joinPcm16Base64 } from './utils/pcm';
@@ -15,9 +16,9 @@ const selectClass =
 
 function Panel({ title, text, placeholder }: { title: string; text: string; placeholder: string }) {
   return (
-    <section className="min-h-[160px] rounded-xl border border-border-hairline bg-surface p-5">
+    <section className="flex min-h-0 flex-col rounded-xl border border-border-hairline bg-surface p-4">
       <h2 className="text-sm font-semibold text-ink-muted">{title}</h2>
-      <p className={`mt-3 text-lg leading-relaxed ${text ? '' : 'text-ink-muted'}`}>{text || placeholder}</p>
+      <p className={`mt-2 min-h-0 flex-1 overflow-y-auto leading-relaxed ${text ? 'text-lg' : 'text-sm text-ink-muted'}`}>{text || placeholder}</p>
     </section>
   );
 }
@@ -115,14 +116,16 @@ export default function App() {
   };
 
   return (
-    <main className="mx-auto min-h-screen max-w-3xl px-4 py-10 text-ink sm:py-16">
-      <h1 className="text-3xl font-bold tracking-tight">GadhVani</h1>
-      <p className="mt-2 text-ink-muted">
-        Speak {direction.from} and hear it in {direction.to}.
-      </p>
+    <main className="mx-auto flex h-dvh min-h-[560px] max-w-3xl flex-col gap-3 px-4 py-4 text-ink sm:gap-5 sm:py-8">
+      <header className="flex flex-wrap items-baseline gap-x-4">
+        <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">GadhVani</h1>
+        <p className="text-sm text-ink-muted sm:text-base">
+          Speak {direction.from} and hear it in {direction.to}.
+        </p>
+      </header>
 
-      <div className="mt-8 grid gap-4 sm:grid-cols-3">
-        <div>
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 sm:gap-4">
+        <div className="col-span-2 sm:col-span-1">
           <span className="block text-sm font-medium text-ink-muted">Direction</span>
           <button
             type="button"
@@ -174,7 +177,7 @@ export default function App() {
         type="button"
         disabled={status === 'starting' || status === 'translating'}
         onClick={() => void (status === 'recording' ? finish() : start())}
-        className={`mt-6 flex min-h-[56px] w-full items-center justify-center gap-2 rounded-lg text-base font-medium text-white disabled:opacity-70 ${
+        className={`flex min-h-[52px] w-full shrink-0 items-center justify-center gap-2 rounded-lg text-base font-medium text-white disabled:opacity-70 ${
           status === 'recording' ? 'bg-deodar' : 'bg-spruce hover:bg-spruce-hover'
         }`}
       >
@@ -194,15 +197,17 @@ export default function App() {
       </button>
 
       {error && (
-        <p role="alert" className="mt-4 rounded-lg border border-deodar/30 bg-deodar/5 px-4 py-3 text-sm text-deodar">
+        <p role="alert" className="rounded-lg border border-deodar/30 bg-deodar/5 px-4 py-2 text-sm text-deodar">
           {error}
         </p>
       )}
 
-      <div aria-live="polite" className="mt-6 grid gap-4 sm:grid-cols-2">
+      <div aria-live="polite" className="grid min-h-0 flex-1 grid-cols-2 gap-3 sm:gap-4">
         <Panel title={direction.from} text={source} placeholder="What you say appears here." />
         <Panel title={direction.to} text={translation} placeholder="The translation appears here and plays aloud." />
       </div>
+
+      <ApiPanel options={options} />
     </main>
   );
 }
