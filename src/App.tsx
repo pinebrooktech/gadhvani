@@ -1,351 +1,208 @@
-/**
- * @license
- * SPDX-License-Identifier: Apache-2.0
- */
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { ArrowLeftRight, Loader2, Mic, Square } from 'lucide-react';
+import { DEFAULT_OPTIONS, DIRECTIONS, REGISTERS, VOICES, type RegisterId, type VoiceId } from './profiles';
+import { MicPcmStreamer, PcmStreamPlayer } from './utils/audioPlayer';
+import { joinPcm16Base64 } from './utils/pcm';
+import { streamSpeech } from './utils/speechClient';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  DEFAULT_MODULATION_PROFILE,
-  type AdapterPayload,
-  type DatasetPayload,
-  type DatasetRow,
-  type TranscriptEntry,
-  type VoiceModulationProfile,
-} from './utils/garhwali';
-import { StudioView } from './components/StudioView';
-import { LiveTranslateView } from './components/LiveTranslateView';
-import { DatasetView } from './components/DatasetView';
-import { ModulationView } from './components/ModulationView';
+// Microphone chunks are 1024 samples at 16 kHz, so this is about a minute.
+const MAX_CHUNKS = 940;
 
-type TabId = 'studio' | 'translate' | 'dataset' | 'modulation';
+type Status = 'idle' | 'starting' | 'recording' | 'translating';
 
-const STORAGE_KEYS = {
-  profile: 'gadhvani_profile_v1',
-  customRows: 'gadhvani_custom_phrases_v1',
-  transcript: 'gadhvani_transcript_v1',
-};
+const selectClass =
+  'mt-1 min-h-[44px] w-full rounded-lg border border-border-hairline bg-surface px-3 text-sm disabled:bg-canvas disabled:text-ink-muted';
 
-function readStorage<T>(key: string, fallback: T): T {
-  try {
-    const raw = window.localStorage.getItem(key);
-    if (!raw) return fallback;
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
-  }
+function Panel({ title, text, placeholder }: { title: string; text: string; placeholder: string }) {
+  return (
+    <section className="min-h-[160px] rounded-xl border border-border-hairline bg-surface p-5">
+      <h2 className="text-sm font-semibold text-ink-muted">{title}</h2>
+      <p className={`mt-3 text-lg leading-relaxed ${text ? '' : 'text-ink-muted'}`}>{text || placeholder}</p>
+    </section>
+  );
+}
+
+function Field({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <label className="block text-sm font-medium text-ink-muted">
+      {label}
+      {children}
+    </label>
+  );
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<TabId>('studio');
-  const [composerText, setComposerText] = useState('How are you doing today?');
-  const [profile, setProfile] = useState<VoiceModulationProfile>(() =>
-    readStorage<VoiceModulationProfile>(STORAGE_KEYS.profile, DEFAULT_MODULATION_PROFILE),
+  const [options, setOptions] = useState(DEFAULT_OPTIONS);
+  const [status, setStatus] = useState<Status>('idle');
+  const [error, setError] = useState<string | null>(null);
+  const [source, setSource] = useState('');
+  const [translation, setTranslation] = useState('');
+
+  const micRef = useRef<MicPcmStreamer | null>(null);
+  const playerRef = useRef<PcmStreamPlayer | null>(null);
+  const requestRef = useRef<AbortController | null>(null);
+  const chunksRef = useRef<string[]>([]);
+
+  useEffect(
+    () => () => {
+      requestRef.current?.abort();
+      micRef.current?.stop();
+      playerRef.current?.dispose();
+    },
+    [],
   );
-  const [customRows, setCustomRows] = useState<DatasetRow[]>(() =>
-    readStorage<DatasetRow[]>(STORAGE_KEYS.customRows, []),
-  );
-  const [transcript, setTranscript] = useState<TranscriptEntry[]>(() =>
-    readStorage<TranscriptEntry[]>(STORAGE_KEYS.transcript, []),
-  );
 
-  const [dataset, setDataset] = useState<DatasetPayload | null>(null);
-  const [datasetLoading, setDatasetLoading] = useState(true);
-  const [datasetError, setDatasetError] = useState<string | null>(null);
+  const direction = DIRECTIONS.find((d) => d.id === options.direction)!;
+  const busy = status !== 'idle';
 
-  const [adapter, setAdapter] = useState<AdapterPayload | null>(null);
-  const [adapterLoading, setAdapterLoading] = useState(true);
-  const [adapterError, setAdapterError] = useState<string | null>(null);
-
-  const [liveVoiceActive, setLiveVoiceActive] = useState(false);
-  const liveVoiceTriggerRef = useRef<(() => void) | null>(null);
-
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(STORAGE_KEYS.profile, JSON.stringify(profile));
-    } catch {
-      // ignore quota errors
+  const finish = async () => {
+    const mic = micRef.current;
+    if (!mic) return;
+    micRef.current = null;
+    mic.stop();
+    const chunks = chunksRef.current;
+    if (chunks.length === 0) {
+      setError('The recording was too short. Please try again.');
+      setStatus('idle');
+      return;
     }
-  }, [profile]);
 
-  useEffect(() => {
+    setStatus('translating');
+    const controller = new AbortController();
+    requestRef.current = controller;
     try {
-      window.localStorage.setItem(STORAGE_KEYS.customRows, JSON.stringify(customRows));
-    } catch {
-      // ignore quota errors
-    }
-  }, [customRows]);
-
-  useEffect(() => {
-    try {
-      window.localStorage.setItem(
-        STORAGE_KEYS.transcript,
-        JSON.stringify(transcript.slice(0, 40)),
+      await streamSpeech(
+        { audio: joinPcm16Base64(chunks), mimeType: 'audio/pcm;rate=16000' },
+        options,
+        {
+          onSource: (text) => setSource((prev) => prev + text),
+          onTranslation: (text) => setTranslation((prev) => prev + text),
+          onAudio: (pcm) => playerRef.current?.enqueuePcm16Base64(pcm),
+        },
+        controller.signal,
       );
-    } catch {
-      // ignore quota errors
-    }
-  }, [transcript]);
-
-  const loadDataset = useCallback(async (force = false) => {
-    setDatasetLoading(true);
-    setDatasetError(null);
-    try {
-      const res = await fetch(`/api/dataset${force ? '?refresh=1' : ''}`);
-      const data = (await res.json()) as DatasetPayload & { error?: string };
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      setDataset(data);
     } catch (err) {
-      setDatasetError(
-        err instanceof Error ? `Dataset fetch error: ${err.message}` : 'Unable to load dataset.',
-      );
-    } finally {
-      setDatasetLoading(false);
+      if (controller.signal.aborted) return;
+      setError(err instanceof Error ? err.message : 'Translation failed.');
     }
-  }, []);
-
-  const loadAdapter = useCallback(async (force = false) => {
-    setAdapterLoading(true);
-    setAdapterError(null);
-    try {
-      const res = await fetch(`/api/adapter${force ? '?refresh=1' : ''}`);
-      const data = (await res.json()) as AdapterPayload & { error?: string };
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      setAdapter(data);
-    } catch (err) {
-      setAdapterError(
-        err instanceof Error
-          ? `Adapter config fetch error: ${err.message}`
-          : 'Unable to load adapter config.',
-      );
-    } finally {
-      setAdapterLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadDataset(false);
-    void loadAdapter(false);
-  }, [loadDataset, loadAdapter]);
-
-  const allDatasetRows = useMemo<DatasetRow[]>(
-    () => [...customRows, ...(dataset?.rows ?? [])],
-    [customRows, dataset],
-  );
-
-  const handleAddCustomRow = useCallback((english: string, garhwali: string) => {
-    setCustomRows((prev) => [
-      {
-        id: `custom-${Date.now()}`,
-        english,
-        garhwali,
-        source: 'custom',
-      },
-      ...prev,
-    ]);
-  }, []);
-
-  const handleDeleteCustomRow = useCallback((id: string) => {
-    setCustomRows((prev) => prev.filter((row) => row.id !== id));
-  }, []);
-
-  const handleAppendTranscript = useCallback((entry: TranscriptEntry) => {
-    setTranscript((prev) => [entry, ...prev].slice(0, 40));
-  }, []);
-
-  const handleUseInStudio = useCallback((english: string) => {
-    setComposerText(english);
-    setActiveTab('studio');
-    window.scrollTo({ top: 0 });
-  }, []);
-
-  const handleSelectTab = (tab: TabId) => {
-    setActiveTab(tab);
-    window.scrollTo({ top: 0 });
+    setStatus('idle');
   };
 
-  const handleHeaderAction = () => {
-    if (activeTab !== 'studio') {
-      setActiveTab('studio');
-      setTimeout(() => liveVoiceTriggerRef.current?.(), 80);
-    } else {
-      liveVoiceTriggerRef.current?.();
+  const start = async () => {
+    setError(null);
+    setSource('');
+    setTranslation('');
+    setStatus('starting');
+    playerRef.current ??= new PcmStreamPlayer(24000);
+    playerRef.current.stop();
+    playerRef.current.unlock();
+    chunksRef.current = [];
+
+    const mic = new MicPcmStreamer();
+    micRef.current = mic;
+    try {
+      await mic.start((chunk) => {
+        chunksRef.current.push(chunk);
+        if (chunksRef.current.length >= MAX_CHUNKS) void finish();
+      });
+      setStatus('recording');
+    } catch (err) {
+      mic.stop();
+      micRef.current = null;
+      setError(`Microphone unavailable: ${err instanceof Error ? err.message : 'permission denied'}`);
+      setStatus('idle');
     }
   };
-
-  const navItems: ReadonlyArray<{ id: TabId; label: string }> = [
-    { id: 'studio', label: 'Studio' },
-    { id: 'translate', label: 'Live Translate' },
-    { id: 'dataset', label: 'Dataset' },
-    { id: 'modulation', label: 'Modulation' },
-  ];
 
   return (
-    <div className="min-h-screen bg-[#F6F8F7] text-[#121C1A] flex flex-col">
-      {/* Three-Zone Top Bar Contract */}
-      <header className="sticky top-0 z-30 border-b border-[#DDE3E1] bg-white/95 backdrop-blur">
-        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between gap-4 px-4 sm:gap-8 sm:px-6">
-          {/* Zone 1: Single-element Brand Wordmark */}
-          <a
-            href="#studio"
-            onClick={(e) => {
-              e.preventDefault();
-              setActiveTab('studio');
+    <main className="mx-auto min-h-screen max-w-3xl px-4 py-10 text-ink sm:py-16">
+      <h1 className="text-3xl font-bold tracking-tight">GadhVani</h1>
+      <p className="mt-2 text-ink-muted">
+        Speak {direction.from} and hear it in {direction.to}.
+      </p>
+
+      <div className="mt-8 grid gap-4 sm:grid-cols-3">
+        <div>
+          <span className="block text-sm font-medium text-ink-muted">Direction</span>
+          <button
+            type="button"
+            disabled={busy}
+            aria-label={`${direction.from} to ${direction.to}. Swap direction`}
+            onClick={() => {
+              setOptions((o) => ({ ...o, direction: o.direction === 'en-gbm' ? 'gbm-en' : 'en-gbm' }));
+              setSource('');
+              setTranslation('');
             }}
-            className="font-display text-xl font-bold tracking-tight text-[#121C1A] whitespace-nowrap shrink-0"
+            className={`${selectClass} flex items-center justify-between hover:border-spruce`}
           >
-            GadhVani
-          </a>
-
-          {/* Zone 2: 4 clean single-line navigation links */}
-          <nav aria-label="Primary navigation" className="hidden md:flex items-center gap-7">
-            {navItems.map((item) => {
-              const active = activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => handleSelectTab(item.id)}
-                  aria-current={active ? 'page' : undefined}
-                  className={`relative py-5 text-sm font-medium whitespace-nowrap shrink-0 transition-colors ${
-                    active ? 'text-[#0F5C4D]' : 'text-[#52605C] hover:text-[#121C1A]'
-                  }`}
-                >
-                  {item.label}
-                  {active && (
-                    <span
-                      aria-hidden="true"
-                      className="absolute inset-x-0 bottom-0 h-[2px] bg-[#0F5C4D]"
-                    />
-                  )}
-                </button>
-              );
-            })}
-          </nav>
-
-          {/* Zone 3: Single primary action button */}
-          <div className="shrink-0">
-            <button
-              type="button"
-              onClick={handleHeaderAction}
-              className={`min-h-[38px] whitespace-nowrap shrink-0 rounded-lg px-4 py-2 text-xs font-medium text-white transition-colors ${
-                liveVoiceActive
-                  ? 'bg-[#B45309] hover:bg-[#92400E]'
-                  : 'bg-[#0F5C4D] hover:bg-[#0B493D]'
-              }`}
-            >
-              {liveVoiceActive ? 'End Live Voice' : 'Live Voice'}
-            </button>
-          </div>
+            <span>{direction.from}</span>
+            <ArrowLeftRight className="h-4 w-4 text-spruce" aria-hidden="true" />
+            <span>{direction.to}</span>
+          </button>
         </div>
+        <Field label="Voice">
+          <select
+            value={options.voice}
+            disabled={busy}
+            onChange={(e) => setOptions((o) => ({ ...o, voice: e.target.value as VoiceId }))}
+            className={selectClass}
+          >
+            {VOICES.map((v) => (
+              <option key={v.id} value={v.id}>
+                {v.id}: {v.description.toLowerCase()}
+              </option>
+            ))}
+          </select>
+        </Field>
+        <Field label="Garhwali dialect">
+          <select
+            value={options.register}
+            disabled={busy}
+            onChange={(e) => setOptions((o) => ({ ...o, register: e.target.value as RegisterId }))}
+            className={selectClass}
+          >
+            {REGISTERS.map((r) => (
+              <option key={r.id} value={r.id}>
+                {r.label}
+              </option>
+            ))}
+          </select>
+        </Field>
+      </div>
 
-        {/* Mobile single-line scrollable nav bar */}
-        <nav
-          aria-label="Mobile navigation"
-          className="flex md:hidden items-center gap-5 overflow-x-auto border-t border-[#EEF2F0] px-4"
-        >
-          {navItems.map((item) => {
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => handleSelectTab(item.id)}
-                aria-current={active ? 'page' : undefined}
-                className={`relative py-2.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
-                  active ? 'text-[#0F5C4D]' : 'text-[#52605C]'
-                }`}
-              >
-                {item.label}
-                {active && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute inset-x-0 bottom-0 h-[2px] bg-[#0F5C4D]"
-                  />
-                )}
-              </button>
-            );
-          })}
-        </nav>
-      </header>
-
-      <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 sm:px-6 sm:py-8">
-        {activeTab === 'studio' && (
-          <StudioView
-            datasetRows={allDatasetRows}
-            datasetTotal={dataset?.totalRows ?? 0}
-            profile={profile}
-            onProfileChange={setProfile}
-            composerText={composerText}
-            onComposerTextChange={setComposerText}
-            transcript={transcript}
-            onAppendTranscript={handleAppendTranscript}
-            onClearTranscript={() => setTranscript([])}
-            onLiveVoiceActiveChange={setLiveVoiceActive}
-            liveVoiceTriggerRef={liveVoiceTriggerRef}
-          />
+      <button
+        type="button"
+        disabled={status === 'starting' || status === 'translating'}
+        onClick={() => void (status === 'recording' ? finish() : start())}
+        className={`mt-6 flex min-h-[56px] w-full items-center justify-center gap-2 rounded-lg text-base font-medium text-white disabled:opacity-70 ${
+          status === 'recording' ? 'bg-deodar' : 'bg-spruce hover:bg-spruce-hover'
+        }`}
+      >
+        {status === 'idle' && <Mic className="h-5 w-5" aria-hidden="true" />}
+        {status === 'recording' && <Square className="h-5 w-5" aria-hidden="true" />}
+        {(status === 'starting' || status === 'translating') && (
+          <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
         )}
+        {
+          {
+            idle: `Speak ${direction.from}`,
+            starting: 'Starting microphone…',
+            recording: 'Stop and translate',
+            translating: 'Translating…',
+          }[status]
+        }
+      </button>
 
-        {activeTab === 'translate' && (
-          <LiveTranslateView
-            profile={profile}
-            customRows={customRows}
-            onAppendTranscript={handleAppendTranscript}
-          />
-        )}
+      {error && (
+        <p role="alert" className="mt-4 rounded-lg border border-deodar/30 bg-deodar/5 px-4 py-3 text-sm text-deodar">
+          {error}
+        </p>
+      )}
 
-        {activeTab === 'dataset' && (
-          <DatasetView
-            datasetRows={allDatasetRows}
-            datasetTotal={dataset?.totalRows ?? 0}
-            sourceUrl={dataset?.sourceUrl || 'https://huggingface.co/datasets/hikinegi/Garhwali-Dataset'}
-            loading={datasetLoading}
-            error={datasetError}
-            isLive={dataset?.live ?? false}
-            profile={profile}
-            onRefresh={() => void loadDataset(true)}
-            onAddCustomRow={handleAddCustomRow}
-            onDeleteCustomRow={handleDeleteCustomRow}
-            onUseInStudio={handleUseInStudio}
-          />
-        )}
-
-        {activeTab === 'modulation' && (
-          <ModulationView
-            adapter={adapter}
-            loading={adapterLoading}
-            error={adapterError}
-            profile={profile}
-            onProfileChange={setProfile}
-            onRefresh={() => void loadAdapter(true)}
-          />
-        )}
-      </main>
-
-      <footer className="border-t border-[#DDE3E1] bg-white">
-        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-2 px-4 py-4 text-xs text-[#52605C] sm:px-6">
-          <span>GadhVani · Conversational Garhwali Speech & Translation</span>
-          <span>
-            Sources:{' '}
-            <a
-              href="https://huggingface.co/datasets/hikinegi/Garhwali-Dataset"
-              target="_blank"
-              rel="noreferrer"
-              className="hover:text-[#0F5C4D] hover:underline"
-            >
-              hikinegi/Garhwali-Dataset
-            </a>
-            {' · '}
-            <a
-              href="https://github.com/gaurav-singh-xyz/garhwali-llm/blob/main/adapter_config.json"
-              target="_blank"
-              rel="noreferrer"
-              className="hover:text-[#0F5C4D] hover:underline"
-            >
-              garhwali-llm adapter_config.json
-            </a>
-          </span>
-        </div>
-      </footer>
-    </div>
+      <div aria-live="polite" className="mt-6 grid gap-4 sm:grid-cols-2">
+        <Panel title={direction.from} text={source} placeholder="What you say appears here." />
+        <Panel title={direction.to} text={translation} placeholder="The translation appears here and plays aloud." />
+      </div>
+    </main>
   );
 }

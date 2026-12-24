@@ -1,28 +1,60 @@
 # GadhVani
 
-## Speech-to-Speech | English to Garhwali
+Speech-to-speech between English and Garhwali, both ways, on Gemini 4 Live.
 
-- Dataset - https://huggingface.co/datasets/hikinegi/Garhwali-Dataset
-- Finetuning reference - https://github.com/gaurav-singh-xyz/garhwali-llm/
+- Phrasebook: https://huggingface.co/datasets/hikinegi/Garhwali-Dataset
 
-## Speech-to-speech endpoint
+## Options
 
-`POST /api/speech-to-speech` takes recorded speech and returns it spoken in Garhwali.
+Every route takes the same three options.
+
+| Option | Values | Default |
+| --- | --- | --- |
+| `direction` | `en-gbm` (English to Garhwali), `gbm-en` (Garhwali to English) | `en-gbm` |
+| `voice` | `Kore`, `Puck`, `Charon`, `Fenrir`, `Zephyr` | `Kore` |
+| `register` | `conversational`, `pauri`, `tehri`, `chamoli`, `respectful` | `conversational` |
+
+`register` is the Garhwali dialect: the one spoken for `en-gbm`, the one to expect for `gbm-en`.
+
+## Routes
+
+| Route | Use it for |
+| --- | --- |
+| `POST /api/speech-to-speech/stream` | One recording in, audio streamed back as it is spoken |
+| `POST /api/speech-to-speech` | One recording in, a complete WAV back |
+| `WS /ws/speech-to-speech` | Continuous interpreting while someone talks |
+| `GET /api` | Routes and options |
+| `GET /api/health` | Liveness |
+
+### Recordings
 
 ```json
-{
-  "audio": "<base64>",
-  "mimeType": "audio/wav",
-  "profile": { "voiceName": "Kore", "register": "pauri" }
-}
+{ "audio": "<base64>", "mimeType": "audio/wav", "direction": "en-gbm", "voice": "Kore", "register": "pauri" }
 ```
 
-`mimeType` can be WAV, WebM, MP3, M4A, OGG, FLAC, or `audio/pcm;rate=16000`. Audio is limited to 3 MB. `profile` and `customRows` are optional.
+Audio is mono 16-bit, as `audio/wav` or `audio/pcm;rate=16000`, up to 3 MB.
 
-The response has `sourceText`, `sourceLanguage`, `garhwaliDevanagari`, `garhwaliRoman`, and `audioBase64` (24 kHz WAV), plus the `voice` and `register` used.
+The plain route returns `sourceText`, `translatedText`, `audioBase64` (24 kHz WAV) and the options used.
 
-## Deployment
+The streaming route sends server-sent events: `meta` (options and `sampleRate`), then `source` and `translation` (`text` to append) and `audio` (`pcm`: base64 24 kHz mono 16-bit) as they arrive, then `done`, or `error` if the model fails partway. Earlier failures are ordinary JSON errors with an HTTP status.
 
-On Vercel, `api/server.ts` serves all `/api/*` and `/ws/*` traffic. Set `GEMINI_API_KEY` in the project's environment variables.
+```bash
+printf '{"audio":"%s","mimeType":"audio/wav","direction":"en-gbm"}' "$(base64 < speech.wav | tr -d '\n')" |
+  curl -N https://gadhvani.vercel.app/api/speech-to-speech/stream -H 'Content-Type: application/json' -d @-
+```
 
-`npm test` runs offline against a stub. `npm run check:s2s -- https://gadhvani.vercel.app` sends real speech through all 25 voice and register combinations.
+### Socket
+
+Connect to `/ws/speech-to-speech?direction=en-gbm&voice=Kore&register=pauri` and send `{"audio":"<base64 16 kHz mono 16-bit PCM>"}` about every 100 ms. Pauses end a turn. Messages have a `type`: `ready`, `source`, `translation`, `audio`, `turnComplete` or `error`. Reconnect when the socket closes: Gemini limits a session to 15 minutes, and Vercel may close it sooner.
+
+## Running
+
+Set `GEMINI_API_KEY`, then:
+
+```bash
+npm install && npm run build && npm start
+```
+
+The server listens on `PORT` (default 3000), so it runs as is on Railway or any container host. On Vercel, `api/server.ts` serves `/api/*` and `/ws/*`.
+
+`npm test` runs offline. `npm run check:live -- <url>` sends real speech through all 25 profiles in both directions.
