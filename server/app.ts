@@ -7,6 +7,7 @@ import {
   buildConversationalSystemInstruction,
   buildSpeechStyleDirective,
   DEFAULT_MODULATION_PROFILE,
+  DIALECT_REGISTERS,
   isAllowedTranslateTarget,
   LIVE_TRANSLATE_TARGETS,
   matchDatasetExamples,
@@ -255,6 +256,29 @@ export const app = express();
 // Base64 audio is a third larger than its bytes; the rest leaves room for the profile and custom phrases.
 app.use(express.json({ limit: Math.ceil(MAX_AUDIO_BYTES * 1.4) }));
 
+const ROUTES = [
+  { method: 'GET', path: '/api', description: 'This list.' },
+  { method: 'GET', path: '/api/health', description: 'Liveness check.' },
+  { method: 'GET', path: '/api/dataset', description: 'Garhwali phrase pairs. ?refresh=1 skips the cache.' },
+  { method: 'GET', path: '/api/adapter', description: 'LoRA adapter config and loss history. ?refresh=1 skips the cache.' },
+  { method: 'POST', path: '/api/translate', description: 'Text to Garhwali text. Body: text, profile?, customRows?.' },
+  { method: 'POST', path: '/api/tts', description: 'Garhwali text to a WAV. Body: text, profile?.' },
+  { method: 'POST', path: '/api/tts/stream', streaming: 'sse', description: 'Garhwali text to streamed 24 kHz PCM. Body: text, profile?, styleOverride?.' },
+  { method: 'POST', path: '/api/tts/dialogue', description: 'Two-speaker dialogue to a WAV. Body: lines[{speaker,text}], profile?, voiceA?, voiceB?.' },
+  { method: 'POST', path: '/api/speech-to-speech', description: 'Recorded speech to a Garhwali WAV. Body: audio, mimeType, profile?, customRows?.' },
+  { method: 'POST', path: '/api/speech-to-speech/stream', streaming: 'sse', description: 'Recorded speech to a transcript, then streamed 24 kHz Garhwali PCM. Same body.' },
+  { method: 'WS', path: '/ws/live-conversation', streaming: 'websocket', description: 'Live Garhwali voice chat. Query: voice, register, rank, alpha, cadence, warmth, strictness, retroflex.' },
+  { method: 'WS', path: '/ws/live-translate', streaming: 'websocket', description: 'Live interpreting into hi, en, ne, pa, es or fr (not Garhwali). Query: target, mirror, voice, echo.' },
+] as const;
+
+app.get('/api', (_req, res) => {
+  res.json({
+    routes: ROUTES,
+    voices: PRESET_VOICES.map((v) => v.id),
+    registers: DIALECT_REGISTERS.map((r) => r.id),
+  });
+});
+
 // Health check
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true });
@@ -395,6 +419,71 @@ app.post('/api/translate', async (req, res) => {
   }
 });
 
+interface EventStream {
+  readonly closed: boolean;
+  send(event: string, data: Record<string, unknown>): void;
+  end(): void;
+}
+
+function openEventStream(res: express.Response): EventStream {
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+
+  // Listen on the response: the request's own 'close' fires as soon as its body has been read.
+  let closed = false;
+  res.on('close', () => {
+    closed = true;
+  });
+  return {
+    get closed() {
+      return closed;
+    },
+    send(event, data) {
+      if (!closed) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    },
+    end() {
+      if (!closed) res.end();
+    },
+  };
+}
+
+/** Speak text into an event stream as `meta`, then `audio` chunks, then `done` or `error`. */
+async function streamSpeech(events: EventStream, text: string, voice: string, style: string) {
+  try {
+    const stream = await audioAi.interactions.create({
+      model: 'gemini-3.8-flash-lite-tts',
+      input: [{ type: 'text', text, annotations: [{ type: 'speech_metadata', style }] }],
+      response_format: { type: 'audio' },
+      generation_config: { speech_config: [{ language: 'hi-IN', voice }] },
+      stream: true,
+      store: false,
+    });
+
+    events.send('meta', { sampleRate: 24000, voice, style });
+
+    let chunks = 0;
+    for await (const event of stream) {
+      if (events.closed) break;
+      if (event.event_type === 'step.delta' && event.delta.type === 'audio' && event.delta.data) {
+        chunks++;
+        events.send('audio', { pcm: event.delta.data });
+      }
+    }
+
+    if (chunks === 0) {
+      events.send('error', { error: 'No audio chunks were returned by the speech model.' });
+    } else {
+      events.send('done', { chunks });
+    }
+  } catch (err) {
+    events.send('error', { error: getUpstreamErrorMessage(err).message });
+  } finally {
+    events.end();
+  }
+}
+
 // Streaming TTS (SSE emitting raw 24kHz L16 PCM chunks as base64) via gemini-3.8-flash-lite-tts
 app.post('/api/tts/stream', async (req, res) => {
   const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
@@ -417,74 +506,7 @@ app.post('/api/tts/stream', async (req, res) => {
       ? req.body.styleOverride.trim().slice(0, 400)
       : buildSpeechStyleDirective(profile);
 
-  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders?.();
-
-  let closed = false;
-  // Listen on the response: the request's own 'close' fires as soon as its body has been read.
-  res.on('close', () => {
-    closed = true;
-  });
-
-  const sendEvent = (event: string, data: Record<string, unknown>) => {
-    if (closed) return;
-    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-  };
-
-  try {
-    const stream = await audioAi.interactions.create({
-      model: 'gemini-3.8-flash-lite-tts',
-      input: [
-        {
-          type: 'text',
-          text,
-          annotations: [
-            {
-              type: 'speech_metadata',
-              style: styleDirective,
-            },
-          ],
-        },
-      ],
-      response_format: { type: 'audio' },
-      generation_config: {
-        speech_config: [
-          {
-            language: 'hi-IN',
-            voice: profile.voiceName,
-          },
-        ],
-      },
-      stream: true,
-      store: false,
-    });
-
-    sendEvent('meta', { sampleRate: 24000, voice: profile.voiceName, style: styleDirective });
-
-    let emittedChunks = 0;
-    for await (const event of stream) {
-      if (closed) break;
-      if (event.event_type === 'step.delta' && event.delta.type === 'audio' && event.delta.data) {
-        emittedChunks++;
-        sendEvent('audio', { pcm: event.delta.data });
-      }
-    }
-
-    if (emittedChunks === 0) {
-      sendEvent('error', { error: 'No audio chunks were returned by the speech model.' });
-    } else {
-      sendEvent('done', { chunks: emittedChunks });
-    }
-  } catch (err) {
-    const mapped = getUpstreamErrorMessage(err);
-    sendEvent('error', { error: mapped.message });
-  } finally {
-    if (!closed) {
-      res.end();
-    }
-  }
+  await streamSpeech(openEventStream(res), text, profile.voiceName, styleDirective);
 });
 
 // Unary WAV TTS for instant download & fallback replay
@@ -613,20 +635,19 @@ async function translateSpeech(
   };
 }
 
-// Speech in, Garhwali speech out. Request: { audio: base64, mimeType, profile?, customRows? }.
-app.post('/api/speech-to-speech', async (req, res) => {
+/** Validate, transcribe and translate a speech-to-speech request. Answers failures itself and returns null. */
+async function handleSpokenInput(req: express.Request, res: express.Response) {
   const input = parseAudioInput(req.body?.audio, req.body?.mimeType);
   if ('error' in input) {
     res.status(input.status).json({ error: input.error });
-    return;
+    return null;
   }
   if (!process.env.GEMINI_API_KEY) {
     res.status(503).json({ error: 'GEMINI_API_KEY is not configured on the server.' });
-    return;
+    return null;
   }
 
   const profile = sanitizeProfile(req.body?.profile);
-  const styleDirective = buildSpeechStyleDirective(profile);
   const hfRows = await fetchDatasetPayload(false).then(
     (ds) => ds.rows,
     () => [] as DatasetRow[],
@@ -640,9 +661,35 @@ app.post('/api/speech-to-speech', async (req, res) => {
     ]);
     if (!translation.sourceText || !translation.garhwaliDevanagari) {
       res.status(422).json({ error: 'No speech was recognized in the recording. Please try again.' });
-      return;
+      return null;
     }
+    return { translation, profile, styleDirective: buildSpeechStyleDirective(profile) };
+  } catch (err) {
+    const mapped = getUpstreamErrorMessage(err);
+    res.status(mapped.status).json({ error: mapped.message });
+    return null;
+  }
+}
 
+// Same request as /api/speech-to-speech, answered as SSE: transcript, meta, audio..., done.
+// Failures before the transcript are ordinary JSON errors; later ones arrive as an `error` event.
+app.post('/api/speech-to-speech/stream', async (req, res) => {
+  const spoken = await handleSpokenInput(req, res);
+  if (!spoken) return;
+  const { translation, profile, styleDirective } = spoken;
+
+  const events = openEventStream(res);
+  events.send('transcript', { ...translation, voice: profile.voiceName, register: profile.register });
+  await streamSpeech(events, translation.garhwaliDevanagari, profile.voiceName, styleDirective);
+});
+
+// Speech in, Garhwali speech out. Request: { audio: base64, mimeType, profile?, customRows? }.
+app.post('/api/speech-to-speech', async (req, res) => {
+  const spoken = await handleSpokenInput(req, res);
+  if (!spoken) return;
+  const { translation, profile, styleDirective } = spoken;
+
+  try {
     const speech = await audioAi.interactions.create({
       model: 'gemini-3.8-flash-lite-tts',
       input: [

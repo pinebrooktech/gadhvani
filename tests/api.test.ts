@@ -93,6 +93,28 @@ for (const { id: voiceName } of PRESET_VOICES) {
       assert.equal(wav.toString('latin1', 0, 4), 'RIFF');
       assert.deepEqual(stripWavHeader(wav), PCM);
     });
+
+    test(`speech-to-speech stream: ${voiceName} / ${register}`, async () => {
+      upstreamRequests = [];
+      const profile = { ...DEFAULT_MODULATION_PROFILE, voiceName, register };
+      const res = await post('/api/speech-to-speech/stream', { ...recording, profile });
+      assert.equal(res.status, 200);
+      assert.match(res.headers.get('content-type') ?? '', /text\/event-stream/);
+      const events = (await res.text())
+        .trim()
+        .split('\n\n')
+        .map((block) => block.match(/^event: (.+)\ndata: (.+)$/)!)
+        .map(([, name, data]) => ({ name, data: JSON.parse(data) }));
+
+      assert.deepEqual(events.map((e) => e.name), ['transcript', 'meta', 'audio', 'done']);
+      assert.equal(events[0].data.sourceText, 'Where do you live?');
+      assert.equal(events[0].data.register, register);
+      assert.deepEqual(Buffer.from(events[2].data.pcm, 'base64'), PCM);
+      const speak = upstreamRequests[1];
+      assert.equal(speak.stream, true);
+      assert.equal(speak.generation_config.speech_config[0].voice, voiceName);
+      assert.equal(speak.input[0].annotations[0].style, buildSpeechStyleDirective(profile));
+    });
   }
 }
 
@@ -113,9 +135,11 @@ test('speech-to-speech reports silence instead of speaking', async () => {
   upstreamRequests = [];
   transcript = '';
   const res = await post('/api/speech-to-speech', recording);
+  const streamed = await post('/api/speech-to-speech/stream', recording);
   transcript = 'Where do you live?';
   assert.equal(res.status, 422);
-  assert.equal(upstreamRequests.length, 1);
+  assert.equal(streamed.status, 422);
+  assert.equal(upstreamRequests.length, 2);
 });
 
 test('streaming TTS delivers audio and finishes', async () => {
@@ -130,4 +154,14 @@ test('stripWavHeader skips extra chunks and leaves bare PCM alone', () => {
   const list = Buffer.from('LIST\x04\x00\x00\x00abcd', 'latin1');
   assert.deepEqual(stripWavHeader(Buffer.concat([wav.subarray(0, 36), list, wav.subarray(36)])), PCM);
   assert.deepEqual(stripWavHeader(PCM), PCM);
+});
+
+test('GET /api lists exactly the HTTP routes the server registers', async () => {
+  const { app } = await import('../server/app.js');
+  const registered = (app as any)._router.stack
+    .filter((layer: any) => layer.route)
+    .map(({ route }: any) => `${Object.keys(route.methods)[0].toUpperCase()} ${route.path}`);
+  const { routes } = (await (await fetch(`${base}/api`)).json()) as any;
+  const listed = routes.filter((r: any) => r.method !== 'WS').map((r: any) => `${r.method} ${r.path}`);
+  assert.deepEqual(listed.sort(), registered.sort());
 });
