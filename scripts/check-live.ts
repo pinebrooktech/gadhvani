@@ -48,7 +48,7 @@ const checks = VOICES.flatMap((v) =>
   REGISTERS.map((r) => ({
     label: `${v.id}/${r.id}`,
     run: () =>
-      roundTrip({ voice: v.id, register: r.id }, statement, [/morning/i, /brother/i, /tomorrow/i], [/brother/i, /Delhi/i, /home/i]),
+      roundTrip({ voice: v.id, register: r.id }, statement, [/morning/i, /brother/i, /tomorrow/i], [/^(?!.*\b(sister|yesterday|and I)\b).*brother/i, /Delhi/i, /home/i, /tomorrow/i]),
   })),
 );
 checks.unshift({
