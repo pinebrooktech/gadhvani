@@ -1,6 +1,7 @@
 export const DIRECTIONS = [
-  { id: 'en-gbm', from: 'English', to: 'Garhwali' },
-  { id: 'gbm-en', from: 'Garhwali', to: 'English' },
+  { id: 'en-gbm', label: 'English → Garhwali' },
+  { id: 'gbm-en', label: 'Garhwali → English' },
+  { id: 'auto', label: 'English ⇄ Garhwali' },
 ] as const;
 
 export const VOICES = [

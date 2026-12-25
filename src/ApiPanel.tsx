@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { Check, Copy, X } from 'lucide-react';
 import type { SpeechOptions } from './profiles';
+import { socketUrl } from './utils/liveSession';
 
 function CopyRow({ label, value }: { label: string; value: string }) {
   const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
@@ -39,26 +40,28 @@ function CopyRow({ label, value }: { label: string; value: string }) {
 /** Endpoint addresses for this deployment, matching the options chosen above. */
 export function ApiPanel({ options }: { options: SpeechOptions }) {
   const { origin } = window.location;
-  const socket = `${origin.replace(/^http/, 'ws')}/ws/speech-to-speech?${new URLSearchParams({ ...options })}`;
   const body = JSON.stringify({ audio: '<base64 WAV>', mimeType: 'audio/wav', ...options });
 
   return (
-    <section className="shrink-0 rounded-xl border border-border-hairline bg-surface px-4 pt-3">
-      <div className="mb-2 flex items-baseline justify-between gap-4">
-        <h2 className="text-sm font-semibold">Use it from your app</h2>
+    <details
+      open={window.matchMedia('(min-width: 64rem)').matches}
+      className="self-start rounded-xl border border-border-hairline bg-surface px-4 lg:col-start-2"
+    >
+      <summary className="flex min-h-[44px] cursor-pointer items-center text-sm font-semibold">API</summary>
+      <div className="relative">
         <a
           href="https://github.com/pinebrooktech/gadhvani#routes"
           target="_blank"
           rel="noreferrer"
-          className="text-sm text-spruce underline"
+          className="absolute -top-8 right-0 text-sm text-spruce underline"
         >
-          API guide
+          Guide
         </a>
       </div>
-      <CopyRow label="WebSocket" value={socket} />
+      <CopyRow label="WebSocket" value={socketUrl(options)} />
       <CopyRow label="Streaming" value={`${origin}/api/speech-to-speech/stream`} />
       <CopyRow label="Standard" value={`${origin}/api/speech-to-speech`} />
       <CopyRow label="POST body" value={body} />
-    </section>
+    </details>
   );
 }

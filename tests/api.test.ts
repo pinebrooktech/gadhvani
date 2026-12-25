@@ -4,6 +4,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import test, { after, before, beforeEach } from 'node:test';
 import { WebSocket, WebSocketServer } from 'ws';
+import { addToConversation, type ConversationEvent, type Turn } from '../src/conversation.js';
 import { DIRECTIONS, REGISTERS, VOICES } from '../src/profiles.js';
 import { pcmToWav, readWav } from '../server/audio.js';
 
@@ -12,7 +13,7 @@ const REPLY = Buffer.alloc(4800, 7);
 const clip = readFileSync(new URL('./fixtures/statement-en.wav', import.meta.url));
 let setups: any[] = [];
 let heard: Buffer[] = [];
-let mode: 'reply' | 'mute' | 'quota' | 'drop' = 'reply';
+let mode: 'reply' | 'slow' | 'mute' | 'quota' | 'drop' = 'reply';
 
 const upstreamHttp = http.createServer();
 new WebSocketServer({ server: upstreamHttp }).on('connection', (ws) => {
@@ -20,6 +21,11 @@ new WebSocketServer({ server: upstreamHttp }).on('connection', (ws) => {
   let frames = 0;
   const reply = () => {
     if (mode === 'drop') return ws.close(1011, 'internal');
+    if (mode === 'slow') {
+      send({ serverContent: { inputTranscription: { text: 'one' } } });
+      setTimeout(() => send({ serverContent: { turnComplete: true } }), 300);
+      return;
+    }
     if (mode === 'reply') {
       send({ serverContent: { inputTranscription: { text: 'How is ' } } });
       send({ serverContent: { inputTranscription: { text: 'he?' } } });
@@ -86,7 +92,7 @@ async function events(res: Response) {
     .map(([, name, data]) => ({ name, data: JSON.parse(data) }));
 }
 
-for (const { id: direction, to } of DIRECTIONS) {
+for (const { id: direction } of DIRECTIONS) {
   for (const { id: voice } of VOICES) {
     for (const { id: register, style } of REGISTERS) {
       test(`${direction} ${voice} ${register}`, async () => {
@@ -105,10 +111,11 @@ for (const { id: direction, to } of DIRECTIONS) {
         assert.match(setup.model, /gemini-4-live$/);
         const speech = setup.generationConfig.speechConfig;
         assert.equal(speech.voiceConfig.prebuiltVoiceConfig.voiceName, voice);
-        assert.equal(speech.languageCode, to === 'Garhwali' ? 'hi-IN' : 'en-IN');
+        assert.equal(speech.languageCode, direction === 'gbm-en' ? 'en-IN' : 'hi-IN');
         const instruction = JSON.stringify(setup.systemInstruction);
         assert.ok(instruction.includes(style));
-        assert.match(instruction, new RegExp(`say the same thing in ${to}`));
+        assert.equal(/say the same thing in Garhwali/.test(instruction), direction !== 'gbm-en');
+        assert.equal(/say the same thing in English/.test(instruction), direction !== 'en-gbm');
         // 0.6 s of silence, the clip, then 1 s of silence, at 16 kHz.
         const sent = Buffer.concat(heard);
         const { pcm } = readWav(clip)!;
@@ -183,6 +190,47 @@ test('the socket interprets continuously and keeps audio sent before it is ready
   );
   assert.equal(messages[0].voice, 'Puck');
   assert.deepEqual(heard.map((b) => b[0]), [1, 2, 3]);
+});
+
+test('speech during a reply is held and delivered afterwards', async () => {
+  mode = 'slow';
+  const { ws, messages, closed } = openSocket('direction=auto');
+  const say = (n: number) => ws.send(JSON.stringify({ audio: Buffer.alloc(3200, n).toString('base64') }));
+  ws.on('open', () => [1, 2, 3].forEach(say));
+  let duringReply = 0;
+  ws.on('message', () => {
+    const { type } = messages.at(-1);
+    if (type === 'source') {
+      [4, 5].forEach(say);
+      setTimeout(() => (duringReply = heard.length), 150);
+    } else if (type === 'turnComplete') {
+      setTimeout(() => ws.close(), 100);
+    }
+  });
+  await closed;
+  assert.equal(duringReply, 3);
+  assert.deepEqual(heard.map((b) => b[0]), [1, 2, 3, 4, 5]);
+});
+
+test('conversation turns pair what was said with its reply', () => {
+  const events: ConversationEvent[] = [
+    { type: 'source', text: 'How are ' },
+    { type: 'source', text: 'you?' },
+    { type: 'translation', text: 'Tu kan ' },
+    { type: 'translation', text: 'che?' },
+    { type: 'source', text: 'Me theek chaun.' },
+    { type: 'translation', text: 'I am fine.' },
+    { type: 'turnComplete' },
+    { type: 'turnComplete' },
+  ];
+  const turns = events.reduce<Turn[]>(addToConversation, []);
+  assert.deepEqual(
+    turns.map(({ source, reply, done }) => ({ source, reply, done })),
+    [
+      { source: 'How are you?', reply: 'Tu kan che?', done: true },
+      { source: 'Me theek chaun.', reply: 'I am fine.', done: true },
+    ],
+  );
 });
 
 test('the socket explains invalid options and upstream failures', async () => {

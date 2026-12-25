@@ -1,5 +1,7 @@
 # GadhVani
 
+By [PineBrook Technologies](https://pinebrooktechnologies.com).
+
 Speech-to-speech between English and Garhwali, both ways, on Gemini 4 Live.
 
 - Phrasebook: https://huggingface.co/datasets/hikinegi/Garhwali-Dataset
@@ -10,7 +12,7 @@ Every route takes the same three options.
 
 | Option | Values | Default |
 | --- | --- | --- |
-| `direction` | `en-gbm` (English to Garhwali), `gbm-en` (Garhwali to English) | `en-gbm` |
+| `direction` | `en-gbm` (English to Garhwali), `gbm-en` (Garhwali to English), `auto` (each turn into the other language) | `en-gbm` |
 | `voice` | `Kore`, `Puck`, `Charon`, `Fenrir`, `Zephyr` | `Kore` |
 | `register` | `conversational`, `pauri`, `tehri`, `chamoli`, `respectful` | `conversational` |
 
@@ -45,7 +47,7 @@ printf '{"audio":"%s","mimeType":"audio/wav","direction":"en-gbm"}' "$(base64 < 
 
 ### Socket
 
-Connect to `/ws/speech-to-speech?direction=en-gbm&voice=Kore&register=pauri` and send `{"audio":"<base64 16 kHz mono 16-bit PCM>"}` about every 100 ms. Pauses end a turn. Messages have a `type`: `ready`, `source`, `translation`, `audio`, `turnComplete` or `error`. Reconnect when the socket closes: Gemini limits a session to 15 minutes, and Vercel may close it sooner.
+Connect to `/ws/speech-to-speech?direction=en-gbm&voice=Kore&register=pauri` and send `{"audio":"<base64 16 kHz mono 16-bit PCM>"}` about every 100 ms. Pauses end a turn, and the connection stays open for the whole conversation. Speech sent during a reply is interpreted right after it. Messages have a `type`: `ready`, `source`, `translation`, `audio`, `turnComplete` or `error`. Reconnect when the socket closes: Gemini limits a session to 15 minutes, and Vercel may close it sooner.
 
 ## Running
 

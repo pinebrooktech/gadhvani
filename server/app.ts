@@ -150,6 +150,10 @@ app.use((err: unknown, _req: express.Request, res: express.Response, next: expre
   res.status(status).json({ error });
 });
 
+// About a minute of speech at the 64 to 100 ms per frame that clients send.
+const MAX_HELD_FRAMES = 1000;
+const STALLED_REPLY_MS = 6000;
+
 /** Continuous interpreting: 16 kHz PCM frames in, events out, turns found by voice activity. */
 async function handleLiveSocket(ws: WebSocket, query: URLSearchParams) {
   const send = (message: object) => {
@@ -162,33 +166,52 @@ async function handleLiveSocket(ws: WebSocket, query: URLSearchParams) {
     return;
   }
 
-  // Speech that arrives while the model is still connecting is kept, not lost.
-  const early: string[] = [];
-  let forward = (audio: string) => {
-    if (early.length < 200) early.push(audio);
+  // The model ignores speech while it is connecting or replying, so keep it until it can listen.
+  const held: string[] = [];
+  let listening = false;
+  let sendAudio: (audio: string) => void = () => {};
+  let resumeTimer: NodeJS.Timeout | undefined;
+  const listen = () => {
+    clearTimeout(resumeTimer);
+    listening = true;
+    held.splice(0).forEach((audio) => sendAudio(audio));
+  };
+  const onEvent = (event: InterpreterEvent) => {
+    send(event);
+    if (event.type === 'turnComplete') {
+      listen();
+    } else {
+      listening = false;
+      clearTimeout(resumeTimer);
+      resumeTimer = setTimeout(listen, STALLED_REPLY_MS);
+    }
   };
   ws.on('message', (raw) => {
     try {
       const { audio } = JSON.parse(raw.toString()) as { audio?: unknown };
-      if (typeof audio === 'string' && audio) forward(audio);
+      if (typeof audio === 'string' && audio) {
+        if (listening) sendAudio(audio);
+        else if (held.length < MAX_HELD_FRAMES) held.push(audio);
+      }
     } catch {
       // Ignore malformed frames.
     }
   });
 
   try {
-    const interpreter = await openInterpreter(options, send, false);
+    const interpreter = await openInterpreter(options, onEvent, false);
     ws.on('close', () => interpreter.close());
     if (ws.readyState !== ws.OPEN) interpreter.close();
     send({ type: 'ready', ...options, sampleRate: OUTPUT_SAMPLE_RATE });
-    forward = (audio) => {
+    sendAudio = (audio) => {
       if (ws.readyState === ws.OPEN) interpreter.sendAudio(audio, 16000);
     };
-    early.forEach((audio) => forward(audio));
+    listen();
     await interpreter.ended;
   } catch (err) {
     send({ type: 'error', error: describeError(err).error });
   }
+  clearTimeout(resumeTimer);
   ws.close();
 }
 
