@@ -1,12 +1,14 @@
 import express from 'express';
 import http from 'http';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { DEFAULT_OPTIONS, DIALECTS, DIRECTIONS, VOICES, type SpeechOptions } from '../src/profiles.js';
+import { DEFAULT_OPTIONS, DIALECTS, DIRECTIONS, VOICES } from '../src/profiles.js';
 import { openConversation } from './conversation.js';
-import { InterpreterError, MODEL, OUTPUT_SAMPLE_RATE } from './interpreter.js';
+import { isEnglish } from './language.js';
+import { isValidPass } from './pass.js';
+import { InterpreterError, MODEL, OUTPUT_SAMPLE_RATE, type SessionOptions } from './interpreter.js';
 
 /** Read direction, voice and dialect, filling in defaults; returns an error message for unknown values. */
-export function parseOptions(query: URLSearchParams): SpeechOptions | string {
+export function parseOptions(query: URLSearchParams): SessionOptions | string {
   const choices = { direction: DIRECTIONS, voice: VOICES, dialect: DIALECTS };
   const options: Record<string, string> = { ...DEFAULT_OPTIONS };
   for (const [name, allowed] of Object.entries(choices)) {
@@ -15,7 +17,7 @@ export function parseOptions(query: URLSearchParams): SpeechOptions | string {
     if (!ids.includes(value)) return `"${name}" must be one of: ${ids.join(', ')}.`;
     options[name] = value;
   }
-  return options as unknown as SpeechOptions;
+  return { ...options, ...(query.get('teaching') === '1' && { teaching: true }) } as unknown as SessionOptions;
 }
 
 export const app = express();
@@ -39,6 +41,19 @@ app.use('/api', (_req, res) => {
   res.status(404).json({ error: 'Unknown route. Speech runs over the WebSocket at /ws/speech-to-speech.' });
 });
 
+// Longer lines are cut: a spoken sentence is far shorter.
+const MAX_TEXT_LENGTH = 1000;
+
+/** With GADHVANI_SECRET set, only this site's own page and holders of a pass may connect. */
+function mayConnect(request: http.IncomingMessage, query: URLSearchParams): boolean {
+  const secret = process.env.GADHVANI_SECRET;
+  if (!secret) return true;
+  const pass = query.get('pass');
+  if (pass) return isValidPass(secret, pass);
+  const { origin, host } = request.headers;
+  return !!origin && URL.canParse(origin) && new URL(origin).host === host;
+}
+
 async function handleSocket(ws: WebSocket, query: URLSearchParams) {
   const send = (message: object) => {
     if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(message));
@@ -51,28 +66,33 @@ async function handleSocket(ws: WebSocket, query: URLSearchParams) {
   }
 
   // Speech that arrives while the model is still connecting is kept, not lost.
-  const early: string[] = [];
-  let sendAudio = (audio: string) => {
-    if (early.length < 200) early.push(audio);
+  type Input = { audio?: unknown; text?: unknown };
+  const early: Input[] = [];
+  let accept = (input: Input) => {
+    if (early.length < 200) early.push(input);
   };
   ws.on('message', (raw) => {
     try {
-      const { audio } = JSON.parse(raw.toString()) as { audio?: unknown };
-      if (typeof audio === 'string' && audio) sendAudio(audio);
+      const input = JSON.parse(raw.toString()) as Input | null;
+      if (input) accept(input);
     } catch {
       // Ignore malformed frames.
     }
   });
 
   try {
-    const conversation = await openConversation(options, send);
+    const conversation = await openConversation(options, (event) =>
+      send(event.type === 'source' ? { ...event, language: isEnglish(event.text) ? 'en' : 'gbm' } : event),
+    );
     ws.on('close', conversation.close);
     if (ws.readyState !== ws.OPEN) conversation.close();
     send({ type: 'ready', ...options, sampleRate: OUTPUT_SAMPLE_RATE });
-    sendAudio = (audio) => {
-      if (ws.readyState === ws.OPEN) conversation.sendAudio(audio);
+    accept = ({ audio, text }) => {
+      if (ws.readyState !== ws.OPEN) return;
+      if (typeof audio === 'string' && audio) conversation.sendAudio(audio);
+      if (typeof text === 'string' && text.trim()) conversation.sendText(text.trim().slice(0, MAX_TEXT_LENGTH));
     };
-    early.forEach((audio) => sendAudio(audio));
+    early.forEach((input) => accept(input));
     await conversation.ended;
   } catch (err) {
     if (!(err instanceof InterpreterError)) console.error(err);
@@ -92,5 +112,12 @@ server.on('upgrade', (request, socket, head) => {
     if (process.env.NODE_ENV === 'production' || url.pathname.startsWith('/ws')) socket.destroy();
     return;
   }
-  wss.handleUpgrade(request, socket, head, (ws) => void handleSocket(ws, url.searchParams));
+  wss.handleUpgrade(request, socket, head, (ws) => {
+    if (mayConnect(request, url.searchParams)) {
+      void handleSocket(ws, url.searchParams);
+      return;
+    }
+    ws.send(JSON.stringify({ type: 'error', error: 'A valid pass is needed to connect.' }));
+    ws.close(1008);
+  });
 });

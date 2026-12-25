@@ -6,10 +6,11 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { addToConversation, type ConversationEvent, type Turn } from '../src/conversation.js';
 import { DIALECTS, DIRECTIONS, VOICES } from '../src/profiles.js';
 import { isEnglish } from '../server/language.js';
+import { signPass } from '../server/pass.js';
 
 // Stand-in for the Gemini Live API: each session replies to every third audio frame.
 const TO_ENGLISH = 'say the same thing in English';
-let sessions: { setup: any; heard: number[]; toEnglish: boolean }[] = [];
+let sessions: { setup: any; heard: number[]; texts: string[]; toEnglish: boolean }[] = [];
 let mode: 'reply' | 'slow' | 'quota' | 'drop' = 'reply';
 let spoken = 'How is he?';
 
@@ -29,10 +30,13 @@ new WebSocketServer({ server: upstreamHttp }).on('connection', (ws) => {
   ws.on('message', (raw) => {
     const msg = JSON.parse(raw.toString());
     if (msg.setup) {
-      session = { setup: msg.setup, heard: [], toEnglish: JSON.stringify(msg.setup).includes(TO_ENGLISH) };
+      session = { setup: msg.setup, heard: [], texts: [], toEnglish: JSON.stringify(msg.setup).includes(TO_ENGLISH) };
       sessions.push(session);
       if (mode === 'quota') ws.close(1011, 'You exceeded your current quota');
       else send({ setupComplete: {} });
+    } else if (msg.realtimeInput?.text) {
+      session.texts.push(msg.realtimeInput.text);
+      void reply();
     } else if (msg.realtimeInput?.audio) {
       session.heard.push(Buffer.from(msg.realtimeInput.audio.data, 'base64')[0]);
       if (session.heard.length % 3 === 0) void reply();
@@ -92,6 +96,7 @@ for (const { id: direction } of DIRECTIONS) {
         const reply = direction === 'gbm-en' ? 'to English' : 'to Garhwali';
         assert.deepEqual(messages[0], { type: 'ready', direction, voice: voice.id, dialect, sampleRate: 24000 });
         assert.deepEqual(messages.slice(1).map((m) => m.text ?? m.type), [spoken, reply, 'audio', 'turnComplete']);
+        assert.equal(messages[1].language, direction === 'gbm-en' ? 'gbm' : 'en');
         assert.equal(Buffer.from(messages[3].pcm, 'base64')[0], direction === 'gbm-en' ? 1 : 2);
 
         assert.deepEqual(
@@ -136,6 +141,51 @@ test('a two-way conversation takes speech during replies and answers each speake
     messages.filter((m) => m.text).map((m) => m.text),
     ['How is he?', 'to Garhwali', 'Me theek chaun.', 'to English'],
   );
+});
+
+test('written lines are spoken one reply at a time', async () => {
+  mode = 'slow';
+  const { ws, turns, closed } = openSocket('direction=en-gbm&teaching=1');
+  const write = (text: string) => ws.send(JSON.stringify({ text }));
+  ws.on('open', () => write('Well done.'));
+  setTimeout(() => ['Say hello.', 'Try again.'].forEach(write), 150);
+  await turns(2);
+  assert.deepEqual(sessions[0].texts, ['Well done.', 'Say hello. Try again.']);
+  assert.match(JSON.stringify(sessions[0].setup.systemInstruction), /The speaker is a teacher/);
+  ws.close();
+  await closed;
+});
+
+test('a two-way conversation speaks a written line in the other language only', async () => {
+  const { ws, messages, turns, closed } = openSocket('direction=auto');
+  ws.on('open', () => ws.send(JSON.stringify({ text: 'Where do you live?' })));
+  await turns(1);
+  ws.close();
+  await closed;
+  assert.deepEqual(sessions.flatMap((s) => s.texts.map(() => s.toEnglish)), [false]);
+  assert.equal(messages.find((m) => m.type === 'translation').text, 'to Garhwali');
+});
+
+test('with a secret set, only passes and the site itself may connect', async () => {
+  process.env.GADHVANI_SECRET = 'shared';
+  try {
+    const now = Math.floor(Date.now() / 1000);
+    const first = async (query: string, origin?: string) => {
+      const ws = new WebSocket(`${base.replace('http', 'ws')}/ws/speech-to-speech?${query}`, { origin });
+      const message = await new Promise<any>((resolve) => ws.on('message', (raw) => resolve(JSON.parse(raw.toString()))));
+      ws.close();
+      return message.type;
+    };
+    assert.equal(await first(`pass=${signPass('shared', now + 60)}`, 'https://school.example'), 'ready');
+    assert.equal(await first('', base), 'ready');
+    assert.equal(await first('', 'https://school.example'), 'error');
+    assert.equal(await first(''), 'error');
+    assert.equal(await first(`pass=${signPass('shared', now - 1)}`, base), 'error');
+    assert.equal(await first(`pass=${signPass('other', now + 60)}`), 'error');
+    assert.equal(await first(`pass=${signPass('shared', now + 86_400)}`), 'error');
+  } finally {
+    delete process.env.GADHVANI_SECRET;
+  }
 });
 
 test('the spoken language is recognized from its transcript', () => {

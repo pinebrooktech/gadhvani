@@ -1,5 +1,4 @@
-import type { SpeechOptions } from '../src/profiles.js';
-import { openInterpreter, type Interpreter, type InterpreterEvent, type OneWay } from './interpreter.js';
+import { openInterpreter, type Interpreter, type InterpreterEvent, type OneWay, type SessionOptions } from './interpreter.js';
 import { isEnglish } from './language.js';
 
 // About a minute of speech at the 64 to 100 ms per frame that clients send.
@@ -18,6 +17,8 @@ interface Lane {
 
 export interface Conversation {
   sendAudio(base64: string): void;
+  /** Translate and speak a line of text, after anything already being said. */
+  sendText(text: string): void;
   close(): void;
   readonly ended: Promise<void>;
 }
@@ -29,7 +30,7 @@ export interface Conversation {
  * hear everything; each round, only the one that hears its own source language is passed on.
  */
 export async function openConversation(
-  options: SpeechOptions,
+  options: SessionOptions,
   onEvent: (event: InterpreterEvent) => void,
 ): Promise<Conversation> {
   const directions: OneWay[] = options.direction === 'auto' ? ['en-gbm', 'gbm-en'] : [options.direction];
@@ -39,6 +40,7 @@ export async function openConversation(
 
   // The model ignores speech while it replies, so keep that speech until the reply is over.
   const held: string[] = [];
+  const lines: string[] = [];
   let listening = false;
   let timer: NodeJS.Timeout | undefined;
 
@@ -52,6 +54,20 @@ export async function openConversation(
     speaking = null;
     listening = true;
     for (const audio of held.splice(0)) interpreters.forEach((i) => i.sendAudio(audio));
+    speakLines();
+  };
+
+  const speakLines = () => {
+    if (!listening || !lines.length) return;
+    listening = false;
+    const text = lines.splice(0).join(' ');
+    const direction = isEnglish(text) ? 'en-gbm' : 'gbm-en';
+    const index = Math.max(0, lanes.length === 1 ? 0 : directions.indexOf(direction));
+    // Only this lane replies, so the round is over as soon as it is done.
+    lanes.forEach((lane, i) => (lane.state = i === index ? 'replying' : 'done'));
+    speaking = lanes[index];
+    interpreters[index].sendText(text);
+    timer = setTimeout(listen, STALLED_REPLY_MS);
   };
 
   const choose = (lane: Lane) => {
@@ -109,6 +125,10 @@ export async function openConversation(
     sendAudio: (audio) => {
       if (listening) interpreters.forEach((i) => i.sendAudio(audio));
       else if (held.length < MAX_HELD_FRAMES) held.push(audio);
+    },
+    sendText: (text) => {
+      lines.push(text);
+      speakLines();
     },
   };
 }
