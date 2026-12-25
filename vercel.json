@@ -1,7 +1,6 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "vite",
-  "regions": ["bom1"],
   "functions": {
     "api/server.ts": { "maxDuration": 300 }
   },
