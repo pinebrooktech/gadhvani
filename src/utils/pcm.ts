@@ -19,11 +19,6 @@ export function float32ToPcm16Base64(float32: Float32Array): string {
   return btoa(binary);
 }
 
-/** Join base64 PCM chunks into one base64 string (each chunk may carry its own padding). */
-export function joinPcm16Base64(chunks: string[]): string {
-  return btoa(chunks.map((chunk) => atob(chunk)).join(''));
-}
-
 /**
  * Decode little-endian 16-bit PCM base64 (`audio/l16`) into normalized Float32Array
  * for gapless Web Audio API playback.

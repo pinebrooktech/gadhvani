@@ -15,7 +15,7 @@ export function socketUrl(options: SpeechOptions): string {
 }
 
 const SILENCE_100_MS = btoa('\0'.repeat(3200));
-const FINISH_QUIET_MS = 2500;
+const FINISH_QUIET_MS = 4000;
 
 /** A hands-free conversation: the microphone stays open and replies play as they arrive. */
 export class LiveSession {

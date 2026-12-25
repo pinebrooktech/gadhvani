@@ -37,11 +37,8 @@ function CopyRow({ label, value }: { label: string; value: string }) {
   );
 }
 
-/** Endpoint addresses for this deployment, matching the options chosen above. */
+/** The socket address and message formats for this deployment, matching the options chosen above. */
 export function ApiPanel({ options }: { options: SpeechOptions }) {
-  const { origin } = window.location;
-  const body = JSON.stringify({ audio: '<base64 WAV>', mimeType: 'audio/wav', ...options });
-
   return (
     <details
       open={window.matchMedia('(min-width: 64rem)').matches}
@@ -50,7 +47,7 @@ export function ApiPanel({ options }: { options: SpeechOptions }) {
       <summary className="flex min-h-[44px] cursor-pointer items-center text-sm font-semibold">API</summary>
       <div className="relative">
         <a
-          href="https://github.com/pinebrooktech/gadhvani#routes"
+          href="https://github.com/pinebrooktech/gadhvani#websocket"
           target="_blank"
           rel="noreferrer"
           className="absolute -top-8 right-0 text-sm text-spruce underline"
@@ -59,9 +56,8 @@ export function ApiPanel({ options }: { options: SpeechOptions }) {
         </a>
       </div>
       <CopyRow label="WebSocket" value={socketUrl(options)} />
-      <CopyRow label="Streaming" value={`${origin}/api/speech-to-speech/stream`} />
-      <CopyRow label="Standard" value={`${origin}/api/speech-to-speech`} />
-      <CopyRow label="POST body" value={body} />
+      <CopyRow label="Send" value='{"audio":"<base64 PCM16, 16 kHz>"}' />
+      <CopyRow label="Receive" value='{"type":"audio","pcm":"<base64 PCM16, 24 kHz>"}' />
     </details>
   );
 }

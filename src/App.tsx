@@ -2,22 +2,16 @@ import { useEffect, useRef, useState } from 'react';
 import { ExternalLink, Loader2, Mic, Square, Trash2 } from 'lucide-react';
 import { ApiPanel } from './ApiPanel';
 import { addToConversation, type ConversationEvent, type Turn } from './conversation';
-import { DEFAULT_OPTIONS, DIRECTIONS, REGISTERS, VOICES, type SpeechOptions } from './profiles';
-import { MicPcmStreamer, PcmStreamPlayer } from './utils/audioPlayer';
+import { DEFAULT_OPTIONS, DIALECTS, DIRECTIONS, VOICES, type SpeechOptions } from './profiles';
+import { PcmStreamPlayer } from './utils/audioPlayer';
 import { LiveSession } from './utils/liveSession';
-import { joinPcm16Base64 } from './utils/pcm';
-import { streamSpeech } from './utils/speechClient';
 
-// Microphone chunks are 1024 samples at 16 kHz, so this is about a minute.
-const MAX_CHUNKS = 940;
-
-type Mode = 'live' | 'record';
 type Status = 'idle' | 'starting' | 'listening' | 'finishing';
 
 const FIELDS = [
   { name: 'direction', label: 'Language', choices: DIRECTIONS.map((d) => ({ id: d.id, label: d.label })) },
-  { name: 'voice', label: 'Voice', choices: VOICES.map((v) => ({ id: v.id, label: v.id })) },
-  { name: 'register', label: 'Dialect', choices: REGISTERS.map((r) => ({ id: r.id, label: r.label })) },
+  { name: 'voice', label: 'Voice', choices: VOICES.map((v) => ({ id: v.id, label: v.label })) },
+  { name: 'dialect', label: 'Dialect', choices: DIALECTS.map((d) => ({ id: d.id, label: d.label })) },
 ] as const;
 
 function Conversation({ turns }: { turns: Turn[] }) {
@@ -56,23 +50,17 @@ function Conversation({ turns }: { turns: Turn[] }) {
 }
 
 export default function App() {
-  const [options, setOptions] = useState<SpeechOptions>({ ...DEFAULT_OPTIONS, direction: 'auto' });
-  const [mode, setMode] = useState<Mode>('live');
+  const [options, setOptions] = useState<SpeechOptions>(DEFAULT_OPTIONS);
   const [status, setStatus] = useState<Status>('idle');
   const [error, setError] = useState<string | null>(null);
   const [turns, setTurns] = useState<Turn[]>([]);
 
   const playerRef = useRef<PcmStreamPlayer | null>(null);
   const liveRef = useRef<LiveSession | null>(null);
-  const micRef = useRef<MicPcmStreamer | null>(null);
-  const chunksRef = useRef<string[]>([]);
-  const requestRef = useRef<AbortController | null>(null);
 
   useEffect(
     () => () => {
       liveRef.current?.close();
-      requestRef.current?.abort();
-      micRef.current?.stop();
       playerRef.current?.dispose();
     },
     [],
@@ -80,82 +68,30 @@ export default function App() {
 
   const busy = status !== 'idle';
   const add = (event: ConversationEvent) => setTurns((prev) => addToConversation(prev, event));
-  const settle = (message: string | null) => {
-    add({ type: 'turnComplete' });
-    setError(message);
-    setStatus('idle');
-  };
 
-  const startLive = (player: PcmStreamPlayer) => {
+  const start = () => {
+    setError(null);
+    setStatus('starting');
+    const player = (playerRef.current ??= new PcmStreamPlayer(24000));
+    player.stop();
+    player.unlock();
     const session = new LiveSession(options, player, {
       onReady: () => setStatus((s) => (s === 'starting' ? 'listening' : s)),
       onEvent: add,
       onEnd: (message) => {
         liveRef.current = null;
-        settle(message);
+        add({ type: 'turnComplete' });
+        setError(message);
+        setStatus('idle');
       },
     });
     liveRef.current = session;
     void session.start();
   };
 
-  const startRecording = async () => {
-    chunksRef.current = [];
-    const mic = new MicPcmStreamer();
-    micRef.current = mic;
-    try {
-      await mic.start((chunk) => {
-        chunksRef.current.push(chunk);
-        if (chunksRef.current.length >= MAX_CHUNKS) void sendRecording();
-      });
-      setStatus('listening');
-    } catch (err) {
-      mic.stop();
-      micRef.current = null;
-      settle(`Microphone unavailable: ${err instanceof Error ? err.message : 'permission denied'}`);
-    }
-  };
-
-  const sendRecording = async () => {
-    const mic = micRef.current;
-    if (!mic) return;
-    micRef.current = null;
-    mic.stop();
-    if (chunksRef.current.length === 0) {
-      settle('Too short. Please try again.');
-      return;
-    }
-    setStatus('finishing');
-    const controller = new AbortController();
-    requestRef.current = controller;
-    try {
-      await streamSpeech(
-        { audio: joinPcm16Base64(chunksRef.current), mimeType: 'audio/pcm;rate=16000' },
-        options,
-        {
-          onSource: (text) => add({ type: 'source', text }),
-          onTranslation: (text) => add({ type: 'translation', text }),
-          onAudio: (pcm) => playerRef.current?.enqueuePcm16Base64(pcm),
-        },
-        controller.signal,
-      );
-      settle(null);
-    } catch (err) {
-      if (!controller.signal.aborted) settle(err instanceof Error ? err.message : 'Translation failed.');
-    }
-  };
-
   const onMic = () => {
     if (status === 'idle') {
-      setError(null);
-      setStatus('starting');
-      const player = (playerRef.current ??= new PcmStreamPlayer(24000));
-      player.stop();
-      player.unlock();
-      if (mode === 'live') startLive(player);
-      else void startRecording();
-    } else if (mode === 'record') {
-      void sendRecording();
+      start();
     } else if (status === 'listening') {
       setStatus('finishing');
       liveRef.current?.finish(true);
@@ -166,9 +102,9 @@ export default function App() {
 
   const waiting = status === 'starting' || status === 'finishing';
   const micLabel = {
-    idle: mode === 'live' ? 'Start talking' : 'Record',
+    idle: 'Start talking',
     starting: 'Connecting',
-    listening: mode === 'live' ? 'Listening. Tap to end' : 'Recording. Tap to translate',
+    listening: 'Listening. Tap to end',
     finishing: 'Translating',
   }[status];
 
@@ -226,27 +162,11 @@ export default function App() {
             </p>
           )}
           <div className="grid shrink-0 grid-cols-[1fr_auto_1fr] items-center gap-3 border-t border-border-hairline px-4 py-2">
-            <div role="group" aria-label="Mode" className="flex justify-self-start rounded-lg bg-surface-subtle p-0.5">
-              {(['live', 'record'] as const).map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  disabled={busy}
-                  aria-pressed={mode === m}
-                  onClick={() => setMode(m)}
-                  className={`min-h-[40px] rounded-md px-3 text-sm capitalize ${
-                    mode === m ? 'bg-surface font-medium shadow-sm' : 'text-ink-muted'
-                  }`}
-                >
-                  {m}
-                </button>
-              ))}
-            </div>
+            <span />
             <div className="flex flex-col items-center gap-1">
               <button
                 type="button"
                 onClick={onMic}
-                disabled={waiting && mode === 'record'}
                 aria-label={micLabel}
                 className={`flex h-14 w-14 items-center justify-center rounded-full text-white ${
                   status === 'listening' ? 'animate-pulse bg-deodar' : 'bg-spruce hover:bg-spruce-hover'
@@ -261,7 +181,7 @@ export default function App() {
                 )}
               </button>
               <span role="status" className="text-xs text-ink-muted">
-                {{ idle: ' ', starting: 'Connecting', listening: mode === 'live' ? 'Listening' : 'Recording', finishing: 'Translating' }[status]}
+                {{ idle: ' ', starting: 'Connecting', listening: 'Listening', finishing: 'Translating' }[status]}
               </span>
             </div>
             <button

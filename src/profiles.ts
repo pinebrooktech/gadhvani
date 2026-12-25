@@ -4,34 +4,30 @@ export const DIRECTIONS = [
   { id: 'auto', label: 'English ⇄ Garhwali' },
 ] as const;
 
+// Each choice pairs an English voice with a Garhwali one, since a translation can be in either.
 export const VOICES = [
-  { id: 'Kore', description: 'Warm and articulate' },
-  { id: 'Puck', description: 'Bright and natural' },
-  { id: 'Charon', description: 'Calm and low' },
-  { id: 'Fenrir', description: 'Resonant and steady' },
-  { id: 'Zephyr', description: 'Light and clear' },
+  { id: 'female', label: 'Female', english: 'Zephyr', garhwali: 'Kore' },
+  { id: 'male', label: 'Male', english: 'Puck', garhwali: 'Charon' },
 ] as const;
 
-export const REGISTERS = [
-  { id: 'conversational', label: 'Conversational', style: 'everyday Garhwali phrasing at a natural pace' },
+export const DIALECTS = [
   { id: 'pauri', label: 'Pauri', style: 'Pauri Garhwal speech with clear nasal vowel endings' },
   { id: 'tehri', label: 'Tehri', style: 'Tehri Garhwal speech with smooth vowel glides and a slight sentence-final rise' },
-  { id: 'chamoli', label: 'Chamoli', style: 'upper-valley Chamoli speech, slower and grounded, with clear retroflex consonants' },
-  { id: 'respectful', label: 'Respectful', style: 'polite honorific forms and a gracious tone, as when speaking with elders' },
+  { id: 'chamoli', label: 'Chamoli', style: 'upper-valley Chamoli speech with clear retroflex consonants' },
 ] as const;
 
 export type Direction = (typeof DIRECTIONS)[number]['id'];
 export type VoiceId = (typeof VOICES)[number]['id'];
-export type RegisterId = (typeof REGISTERS)[number]['id'];
+export type DialectId = (typeof DIALECTS)[number]['id'];
 
 export interface SpeechOptions {
   direction: Direction;
   voice: VoiceId;
-  register: RegisterId;
+  dialect: DialectId;
 }
 
 export const DEFAULT_OPTIONS: SpeechOptions = {
-  direction: 'en-gbm',
-  voice: 'Kore',
-  register: 'conversational',
+  direction: 'auto',
+  voice: 'female',
+  dialect: 'pauri',
 };

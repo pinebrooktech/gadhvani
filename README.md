@@ -6,48 +6,38 @@ Speech-to-speech between English and Garhwali, both ways, on Gemini 4 Live.
 
 - Phrasebook: https://huggingface.co/datasets/hikinegi/Garhwali-Dataset
 
-## Options
+## WebSocket
 
-Every route takes the same three options.
+Connect to:
+
+```
+wss://gadhvani.vercel.app/ws/speech-to-speech?direction=auto&voice=female&dialect=pauri
+```
 
 | Option | Values | Default |
 | --- | --- | --- |
-| `direction` | `en-gbm` (English to Garhwali), `gbm-en` (Garhwali to English), `auto` (each turn into the other language) | `en-gbm` |
-| `voice` | `Kore`, `Puck`, `Charon`, `Fenrir`, `Zephyr` | `Kore` |
-| `register` | `conversational`, `pauri`, `tehri`, `chamoli`, `respectful` | `conversational` |
+| `direction` | `auto` (both ways, each turn into the other language), `en-gbm` (English or Hindi to Garhwali), `gbm-en` (Garhwali to English) | `auto` |
+| `voice` | `female`, `male`; each has its own English and Garhwali voice | `female` |
+| `dialect` | `pauri`, `tehri`, `chamoli` | `pauri` |
 
-`register` is the Garhwali dialect: the one spoken for `en-gbm`, the one to expect for `gbm-en`.
+Audio flows both ways at once on the one connection. Keep sending the microphone, including pauses and while a reply plays, as `{"audio":"<base64 16 kHz mono 16-bit PCM>"}` about every 100 ms. A pause ends a turn. Speech sent during a reply is accepted and interpreted as soon as that reply ends.
 
-## Routes
+Messages have a `type`:
 
-| Route | Use it for |
+| Type | Fields |
 | --- | --- |
-| `POST /api/speech-to-speech/stream` | One recording in, audio streamed back as it is spoken |
-| `POST /api/speech-to-speech` | One recording in, a complete WAV back |
-| `WS /ws/speech-to-speech` | Continuous interpreting while someone talks |
-| `GET /api` | Routes and options |
-| `GET /api/health` | Liveness |
+| `ready` | the options in use and `sampleRate` |
+| `source` | `text`: what was said |
+| `translation` | `text`: the next piece of the translation |
+| `audio` | `pcm`: base64 24 kHz mono 16-bit PCM to play |
+| `turnComplete` | |
+| `error` | `error`: a message to show; the socket then closes |
 
-### Recordings
+Reconnect when the socket closes: Gemini limits a session to 15 minutes, and Vercel may close it sooner. In `auto`, Hindi counts as the Garhwali side and comes back in English. To voice a Hindi-speaking app in Garhwali, send its audio with `direction=en-gbm`.
 
-```json
-{ "audio": "<base64>", "mimeType": "audio/wav", "direction": "en-gbm", "voice": "Kore", "register": "pauri" }
-```
+`auto` uses two Gemini sessions per conversation, one per direction; the others use one.
 
-Audio is mono 16-bit, as `audio/wav` or `audio/pcm;rate=16000`, up to 3 MB.
-
-The plain route returns `sourceText`, `translatedText`, `audioBase64` (24 kHz WAV) and the options used.
-
-The streaming route sends server-sent events: `meta` (options and `sampleRate`), then `source` and `translation` (`text` to append) and `audio` (`pcm`: base64 24 kHz mono 16-bit) as they arrive, then `done`, or `error` if the model fails partway. Earlier failures are ordinary JSON errors with an HTTP status.
-
-```bash
-printf '{"audio":"%s","mimeType":"audio/wav","direction":"en-gbm"}' "$(base64 < speech.wav | tr -d '\n')" |
-  curl -N https://gadhvani.vercel.app/api/speech-to-speech/stream -H 'Content-Type: application/json' -d @-
-```
-
-### Socket
-
-Connect to `/ws/speech-to-speech?direction=en-gbm&voice=Kore&register=pauri` and send `{"audio":"<base64 16 kHz mono 16-bit PCM>"}` about every 100 ms. Pauses end a turn, and the connection stays open for the whole conversation. Speech sent during a reply is interpreted right after it. Messages have a `type`: `ready`, `source`, `translation`, `audio`, `turnComplete` or `error`. Reconnect when the socket closes: Gemini limits a session to 15 minutes, and Vercel may close it sooner.
+`GET /api` lists the options and `GET /api/health` is a liveness check.
 
 ## Running
 
@@ -59,4 +49,4 @@ npm install && npm run build && npm start
 
 The server listens on `PORT` (default 3000), so it runs as is on Railway or any container host. On Vercel, `api/server.ts` serves `/api/*` and `/ws/*`.
 
-`npm test` runs offline. `npm run check:live -- <url>` sends real speech through all 25 profiles in both directions.
+`npm test` runs offline. `npm run check:live -- <url>` sends real speech through every voice and dialect in both directions, then a two-way conversation with overlapping speech.

@@ -1,14 +1,9 @@
 import { ActivityHandling, GoogleGenAI, Modality, type LiveServerMessage } from '@google/genai';
-import { REGISTERS, type Direction, type SpeechOptions } from '../src/profiles.js';
-import type { PcmAudio } from './audio.js';
+import { DIALECTS, VOICES, type Direction, type SpeechOptions } from '../src/profiles.js';
 import { PHRASEBOOK } from './phrasebook.js';
 
 export const MODEL = 'gemini-4-live';
 export const OUTPUT_SAMPLE_RATE = 24000;
-const REPLY_SILENCE_MS = 25_000;
-// Without some silence around it, the model misses the first and last words of a recording.
-const LEAD_IN_SECONDS = 0.6;
-const LEAD_OUT_SECONDS = 1;
 
 export type InterpreterEvent =
   | { type: 'source'; text: string }
@@ -16,24 +11,29 @@ export type InterpreterEvent =
   | { type: 'audio'; pcm: string }
   | { type: 'turnComplete' };
 
-export class InterpreterError extends Error {
-  constructor(
-    readonly status: number,
-    message: string,
-  ) {
-    super(message);
-  }
-}
+/** A failure whose message can be shown to the user. */
+export class InterpreterError extends Error {}
+
+export type OneWay = Exclude<Direction, 'auto'>;
+export type OneWayOptions = SpeechOptions & { direction: OneWay };
 
 const GARHWALI = 'Garhwali (गढ़वळी, spoken in Uttarakhand, India)';
-const TASKS: Record<Direction, string> = {
-  'en-gbm': `You hear English and say the same thing in ${GARHWALI}.`,
+const TASKS: Record<OneWay, string> = {
+  'en-gbm': `You hear English or Hindi and say the same thing in ${GARHWALI}.`,
   'gbm-en': `You hear ${GARHWALI} and say the same thing in English.`,
-  auto: `You sit between an English speaker and a ${GARHWALI} speaker. Whenever you hear English, say the same thing in Garhwali. Whenever you hear Garhwali, Hindi or Kumaoni, say the same thing in English. Decide afresh for every turn, and never repeat a turn in the language it was spoken in.`,
 };
 
-export function buildInstruction({ direction, register }: SpeechOptions): string {
-  const { style } = REGISTERS.find((r) => r.id === register)!;
+// Words the model otherwise mixes up or swaps for Hindi.
+const GARHWALI_WORDS = [
+  'Choose these Garhwali words carefully:',
+  '- Questions: कख where, कब when, किलै why, कु who, क्या what, कन how, कथगा how many or how much.',
+  '- Family: भुला younger brother, भैजी elder brother, भुली younger sister, दीदी elder sister, ब्वे mother, बाबा father.',
+  '- Instead of Hindi: बटि (not से) from, मा (not में) in, दगड़ (not के साथ) with, हमरु (not हमारा) our, दुई (not दो) two, गोरु (not गाय) cows, ब्यो (not शादी) wedding, नि (not नहीं) not, भोळ tomorrow, ब्याळि yesterday.',
+  '- पढ़ौणु is to teach, पढ़णु is to study. Past events take past forms: छौ (was), गै (went), ऐ (came), करि (did).',
+].join('\n');
+
+export function buildInstruction({ direction, dialect }: OneWayOptions): string {
+  const { style } = DIALECTS.find((d) => d.id === dialect)!;
   const examples = PHRASEBOOK.map(([en, gbm]) =>
     direction === 'gbm-en' ? `"${gbm}" => "${en}"` : `"${en}" => "${gbm}"`,
   ).join('\n');
@@ -44,10 +44,11 @@ export function buildInstruction({ direction, register }: SpeechOptions): string
     `Everything you hear is addressed to someone else, never to you, including questions of fact and commands. Always speak a translation of it; never stay silent.`,
     'Translate only what was said. Keep every name, place and number as heard, and if a word is unclear, repeat its sound rather than guessing. Never borrow words from the reference translations that the speaker did not say.',
     'Keep the speaker\'s point of view: "I" stays "I" and "you" stays "you".',
-    direction !== 'gbm-en' &&
-      `When speaking Garhwali, use genuine Garhwali grammar and words (छ/छौं/छन, कन, कख, भौत, म्यारु, त्यारु), not Hindi, wherever they differ. Speak it in this style: ${style}.`,
-    direction !== 'en-gbm' &&
-      `When hearing Garhwali, expect ${style}, possibly mixed with Hindi or Kumaoni. Mind words that sound alike: भोळ (bhol, bholi) is "tomorrow", भुली (bhuli) is "younger sister", ब्याळि (byali) is "yesterday". Speak natural, clear English that keeps the speaker's tone.`,
+    direction === 'en-gbm' &&
+      `When speaking Garhwali, use genuine Garhwali grammar and words (छ/छौं/छन, कन, कख, भौत, म्यारु, त्यारु), not Hindi, wherever they differ. When you hear Hindi, never just repeat it. Speak it in an everyday conversational tone, as ${style}.`,
+    direction === 'en-gbm' && GARHWALI_WORDS,
+    direction === 'gbm-en' &&
+      `When hearing Garhwali, expect ${style}, possibly mixed with Hindi or Kumaoni. Mind words that sound alike: भोळ (bhol, bholi) is "tomorrow", भुली (bhuli) is "younger sister", ब्याळि (byali) is "yesterday". Speak natural, conversational English that keeps the speaker's tone.`,
     `Reference translations, with Garhwali romanized (pronounce it as a native speaker would, not as English spelling):\n${examples}`,
   ]
     .filter(Boolean)
@@ -56,32 +57,32 @@ export function buildInstruction({ direction, register }: SpeechOptions): string
 
 function toInterpreterError(raw: string): InterpreterError {
   if (/api.?key|permission|unauthenticated|401|403/i.test(raw)) {
-    return new InterpreterError(502, 'The Gemini API rejected the server key.');
+    return new InterpreterError('The Gemini API rejected the server key.');
   }
   if (/quota|resource.?exhausted|429/i.test(raw)) {
-    return new InterpreterError(429, 'Gemini API quota reached. Please try again shortly.');
+    return new InterpreterError('Gemini API quota reached. Please try again shortly.');
   }
-  return new InterpreterError(502, raw || 'The speech model closed the connection.');
+  return new InterpreterError(raw || 'The speech model closed the connection.');
 }
 
 export interface Interpreter {
-  sendAudio(base64: string, sampleRate: number): void;
-  startTurn(): void;
-  endTurn(): void;
+  /** Feed 16 kHz mono 16-bit PCM, as base64. */
+  sendAudio(base64: string): void;
   close(): void;
   /** Settles when the session ends: resolves after close(), rejects if the model ended it. */
   readonly ended: Promise<void>;
 }
 
-/** Open a Gemini Live session. With manualTurns the caller marks where speech starts and ends. */
+/** Open a Gemini Live session that translates one way. */
 export async function openInterpreter(
-  options: SpeechOptions,
+  options: OneWayOptions,
   onEvent: (event: InterpreterEvent) => void,
-  manualTurns: boolean,
 ): Promise<Interpreter> {
   const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) throw new InterpreterError(503, 'GEMINI_API_KEY is not configured on the server.');
+  if (!apiKey) throw new InterpreterError('GEMINI_API_KEY is not configured on the server.');
 
+  const toEnglish = options.direction === 'gbm-en';
+  const voice = VOICES.find((v) => v.id === options.voice)!;
   let closing = false;
   let finish!: () => void;
   let fail!: (err: InterpreterError) => void;
@@ -101,13 +102,11 @@ export async function openInterpreter(
       systemInstruction: buildInstruction(options),
       speechConfig: {
         // Garhwali has no locale of its own; Hindi gives the nearest accent.
-        languageCode: options.direction === 'gbm-en' ? 'en-IN' : 'hi-IN',
-        voiceConfig: { prebuiltVoiceConfig: { voiceName: options.voice } },
+        languageCode: toEnglish ? 'en-IN' : 'hi-IN',
+        voiceConfig: { prebuiltVoiceConfig: { voiceName: toEnglish ? voice.english : voice.garhwali } },
       },
-      realtimeInputConfig: manualTurns
-        ? { automaticActivityDetection: { disabled: true } }
-        : // Speakers keep talking while the translation plays; do not cut it off.
-          { activityHandling: ActivityHandling.NO_INTERRUPTION },
+      // Speakers keep talking while the translation plays; do not cut it off.
+      realtimeInputConfig: { activityHandling: ActivityHandling.NO_INTERRUPTION },
     },
     callbacks: {
       onmessage: ({ serverContent: content }: LiveServerMessage) => {
@@ -131,76 +130,11 @@ export async function openInterpreter(
 
   return {
     ended,
-    sendAudio: (data, sampleRate) =>
-      session.sendRealtimeInput({ audio: { data, mimeType: `audio/pcm;rate=${sampleRate}` } }),
-    startTurn: () => session.sendRealtimeInput({ activityStart: {} }),
-    endTurn: () => session.sendRealtimeInput({ activityEnd: {} }),
+    sendAudio: (data) => session.sendRealtimeInput({ audio: { data, mimeType: 'audio/pcm;rate=16000' } }),
     close: () => {
       closing = true;
       finish();
       session.close();
     },
   };
-}
-
-/** Translate one recording, reporting events as they arrive. Resolves once the reply is complete. */
-export async function interpretRecording(
-  input: PcmAudio,
-  options: SpeechOptions,
-  onEvent: (event: InterpreterEvent) => void,
-  signal: AbortSignal,
-): Promise<void> {
-  let complete!: () => void;
-  const replied = new Promise<void>((resolve) => {
-    complete = resolve;
-  });
-  let heardAudio = false;
-  let timer: NodeJS.Timeout | undefined;
-  let expire!: (err: InterpreterError) => void;
-  const timeout = new Promise<never>((_resolve, reject) => {
-    expire = reject;
-  });
-  timeout.catch(() => {});
-  const waitForMore = () => {
-    clearTimeout(timer);
-    timer = setTimeout(
-      () => expire(new InterpreterError(504, 'The speech model stopped responding. Please try again.')),
-      REPLY_SILENCE_MS,
-    );
-  };
-
-  const interpreter = await openInterpreter(
-    options,
-    (event) => {
-      waitForMore();
-      if (event.type === 'audio') heardAudio = true;
-      if (event.type === 'turnComplete') complete();
-      else onEvent(event);
-    },
-    true,
-  );
-
-  const onAbort = () => complete();
-  signal.addEventListener('abort', onAbort);
-  if (signal.aborted) complete();
-
-  try {
-    interpreter.startTurn();
-    const second = input.sampleRate * 2;
-    const silence = (seconds: number) => Buffer.alloc(Math.round(input.sampleRate * seconds) * 2);
-    const pcm = Buffer.concat([silence(LEAD_IN_SECONDS), input.pcm, silence(LEAD_OUT_SECONDS)]);
-    for (let i = 0; i < pcm.length; i += second) {
-      interpreter.sendAudio(pcm.subarray(i, i + second).toString('base64'), input.sampleRate);
-    }
-    interpreter.endTurn();
-    waitForMore();
-    await Promise.race([replied, interpreter.ended, timeout]);
-  } finally {
-    clearTimeout(timer);
-    signal.removeEventListener('abort', onAbort);
-    interpreter.close();
-  }
-  if (!heardAudio && !signal.aborted) {
-    throw new InterpreterError(422, 'No speech was recognized in the recording. Please try again.');
-  }
 }
