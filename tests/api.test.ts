@@ -150,7 +150,7 @@ test('written lines are spoken one reply at a time', async () => {
   ws.on('open', () => write('Well done.'));
   setTimeout(() => ['Say hello.', 'Try again.'].forEach(write), 150);
   await turns(2);
-  assert.deepEqual(sessions[0].texts, ['Well done.', 'Say hello. Try again.']);
+  assert.deepEqual(sessions[0].texts, ['[LINE] Well done.', '[LINE] Say hello. Try again.']);
   assert.match(JSON.stringify(sessions[0].setup.systemInstruction), /The speaker is a teacher/);
   ws.close();
   await closed;
